@@ -2,6 +2,8 @@ namespace CollegeStatements.Core;
 
 public enum StatementKind { None, Exam, CurrentControl }
 
+public enum GroupSaveResult { Saved, NameInUse, Stale }
+
 public sealed record Subject(string Code, string Name, string Assessment, StatementKind Suggested,
     bool AllowsCurrentControl);
 

@@ -13,6 +13,8 @@ public partial class MainWindow : Window
     private SemesterPlan? plan;
     private List<SubjectRow> rows = [];
     private string? excelPath;
+    private bool groupHasStudents;
+    private bool refreshingGroups;
 
     public MainWindow()
     {
@@ -136,6 +138,22 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OnEditGroups(object sender, RoutedEventArgs e)
+    {
+        if (groups is null) return;
+
+        try
+        {
+            var editor = new GroupEditorWindow(groups, GroupBox.SelectedItem as string) { Owner = this };
+            editor.ShowDialog();
+            RefreshGroups(editor.SelectedGroupName);
+        }
+        catch (Exception error)
+        {
+            ShowError("Не удалось открыть редактор групп.", error);
+        }
+    }
+
     private bool ConfirmImport(StudentGroup group)
     {
         var panel = new DockPanel { Margin = new Thickness(18), LastChildFill = true };
@@ -158,7 +176,7 @@ public partial class MainWindow : Window
         buttons.Children.Add(save);
         DockPanel.SetDock(buttons, Dock.Bottom);
         panel.Children.Add(buttons);
-        panel.Children.Add(new ListBox { ItemsSource = group.Students });
+        panel.Children.Add(new ListBox { ItemsSource = StudentNames.Sort(group.Students) });
 
         var preview = new Window
         {
@@ -175,17 +193,34 @@ public partial class MainWindow : Window
         selected ??= GroupBox.SelectedItem as string;
         if (groups is null) return;
         var names = groups.List();
-        GroupBox.ItemsSource = names;
-        GroupBox.SelectedItem = selected ?? (names.Count == 1 ? names[0] : null);
+        refreshingGroups = true;
+        try
+        {
+            GroupBox.ItemsSource = names;
+            GroupBox.SelectedItem = names.FirstOrDefault(name => name.Equals(selected, StringComparison.OrdinalIgnoreCase))
+                ?? (names.Count == 1 ? names[0] : null);
+        }
+        finally
+        {
+            refreshingGroups = false;
+        }
+        UpdateSelectedGroup();
     }
 
     private void OnGroupChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!IsLoaded) return;
+        if (IsLoaded && !refreshingGroups) UpdateSelectedGroup();
+    }
+
+    private void UpdateSelectedGroup()
+    {
         var group = GroupBox.SelectedItem as string;
+        groupHasStudents = false;
+        GroupDetails.Text = "";
         try
         {
             int? count = group is null ? null : groups?.Find(group)?.Students.Count;
+            groupHasStudents = count > 0;
             GroupDetails.Text = count is int n ? $"Студентов в группе: {n}" : "";
         }
         catch (Exception error)
@@ -197,7 +232,7 @@ public partial class MainWindow : Window
     }
 
     private void UpdateExportButton() =>
-        ExportButton.IsEnabled = plan is not null && GroupBox.SelectedItem is string
+        ExportButton.IsEnabled = plan is not null && groupHasStudents
             && rows.Any(row => row.Selected && row.Kind != StatementKind.None);
 
     private void OnExport(object sender, RoutedEventArgs e)
@@ -230,6 +265,9 @@ public partial class MainWindow : Window
         {
             var group = groups.Find(groupName)
                 ?? throw new InvalidDataException("Выбранная группа отсутствует в базе.");
+            if (group.Students.Count == 0)
+                throw new InvalidDataException("Добавьте студентов в выбранную группу.");
+
             var docs = selected.Select(row =>
             {
                 using var buffer = new MemoryStream();

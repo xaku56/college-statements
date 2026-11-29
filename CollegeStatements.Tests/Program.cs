@@ -2,6 +2,7 @@ using CollegeStatements.Core;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Validation;
 using DocumentFormat.OpenXml.Wordprocessing;
+using Microsoft.Data.Sqlite;
 using Xls = DocumentFormat.OpenXml.Spreadsheet;
 
 string inputs = args.Length == 0 ? throw new ArgumentException("Укажите каталог с исходными файлами.") : args[0];
@@ -86,13 +87,98 @@ var checks = new (string Name, Action Run)[]
         Is(reopened.List().SequenceEqual(["31 ИС"]), "Группа доступна после открытия базы.");
         Is(reopened.Find("31 ис")!.Students.SequenceEqual(students.Students), "Исходный состав и порядок сохранены.");
     }),
+    ("Сохранённый список читается по русскому алфавиту, полные тёзки сохраняются", () =>
+    {
+        var groups = new GroupStore(Path.Combine(scratch, "alphabet.db"));
+        groups.TryAdd(new StudentGroup("11 ИС",
+            ["Яковлев Ян Иванович", "фёдоров Фёдор Олегович", "Борисов Борис Иванович", "Борисов Борис Иванович"]));
+        Is(groups.Find("11 ИС")!.Students.SequenceEqual(
+            ["Борисов Борис Иванович", "Борисов Борис Иванович", "фёдоров Фёдор Олегович", "Яковлев Ян Иванович"]),
+            "Список старой группы отсортирован, полные тёзки сохранены.");
+    }),
+    ("Редактор создаёт пустую группу и сохраняет изменения состава и названия", () =>
+    {
+        string path = Path.Combine(scratch, "edit.db");
+        var groups = new GroupStore(path);
+        Is(groups.Save(new StudentGroup("12 ИС", [])).Result == GroupSaveResult.Saved, "Создание пустой группы.");
+        var empty = groups.Find("12 ИС")!;
+        Is(empty.Students.Count == 0 && groups.List().Contains("12 ИС"), "Пустая группа доступна.");
+        Is(groups.Save(new StudentGroup("12 ИС", students.Students), empty).Result == GroupSaveResult.Saved, "Состав заполнен.");
+        var original = groups.Find("12 ИС")!;
+        Is(groups.Save(new StudentGroup("  22  ИС  ", ["Яковлев Ян  Иванович", "Иванова Анна Ивановна"]), original).Result
+            == GroupSaveResult.Saved, "Переименование и правка состава.");
+        var reopened = new GroupStore(path);
+        Is(reopened.Find("12 ИС") is null && reopened.List().SequenceEqual(["22 ИС"]), "Старый ключ удалён.");
+        Is(reopened.Find("22 ИС")!.Students.SequenceEqual(["Иванова Анна Ивановна", "Яковлев Ян Иванович"]),
+            "Изменённое ФИО и новый студент сохранились, удалённый студент отсутствует.");
+    }),
+    ("Занятое название сохраняет обе группы без изменений", () =>
+    {
+        var groups = new GroupStore(Path.Combine(scratch, "collision.db"));
+        groups.TryAdd(students);
+        groups.TryAdd(new StudentGroup("32 ИС", ["Иванова Анна Ивановна"]));
+        var original = groups.Find("31 ИС")!;
+        Is(groups.Save(new StudentGroup(" 32  ис ", []), original).Result == GroupSaveResult.NameInUse, "Проверка дубля с другим регистром.");
+        Is(groups.Find("31 ИС")!.Students.SequenceEqual(students.Students), "Исходная группа сохранена.");
+        Is(groups.Find("32 ИС")!.Students.SequenceEqual(["Иванова Анна Ивановна"]), "Другая группа сохранена.");
+    }),
+    ("Устаревшие правки не перезаписывают и не удаляют обновлённую группу", () =>
+    {
+        var groups = new GroupStore(Path.Combine(scratch, "stale.db"));
+        groups.TryAdd(students);
+        var snapshot = groups.Find("31 ИС")!;
+        Is(groups.Save(new StudentGroup("31 ис", []), snapshot).Result == GroupSaveResult.Saved, "Переименование без смены ключа.");
+        Is(groups.Save(students, snapshot).Result == GroupSaveResult.Stale, "Старый редактор отклонён.");
+        Is(!groups.TryDelete(snapshot), "Удаление со старым составом отклонено.");
+        var latest = groups.Find("31 ИС")!;
+        Is(latest.Name == "31 ис" && latest.Students.Count == 0, "Текущие данные сохранены.");
+    }),
+    ("Удаление убирает выбранную группу вместе с её студентами", () =>
+    {
+        var groups = new GroupStore(Path.Combine(scratch, "remove.db"));
+        groups.TryAdd(students);
+        groups.TryAdd(new StudentGroup("11 ИС", ["Иванова Анна Ивановна"]));
+        var original = groups.Find("31 ИС")!;
+        Is(groups.TryDelete(original), "Группа удалена.");
+        Is(groups.Find("31 ИС") is null && groups.List().SequenceEqual(["11 ИС"]), "Другая группа осталась.");
+        Is(groups.TryAdd(students), "После удаления группу можно создать заново.");
+    }),
+    ("Сбой записи при переименовании восстанавливает исходный состав", () =>
+    {
+        string path = Path.Combine(scratch, "rollback.db");
+        var groups = new GroupStore(path);
+        groups.TryAdd(students);
+        var original = groups.Find("31 ИС")!;
+        using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString()))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                CREATE TRIGGER reject_second_student BEFORE INSERT ON students
+                WHEN NEW.list_position = 1
+                BEGIN SELECT RAISE(ABORT, 'test write failure'); END;
+                """;
+            command.ExecuteNonQuery();
+        }
+        try
+        {
+            groups.Save(new StudentGroup("41 ИС", students.Students), original);
+            throw new InvalidOperationException("Тестовый сбой записи не сработал.");
+        }
+        catch (SqliteException error) when (error.SqliteErrorCode == 19)
+        {
+            Is(groups.Find("41 ИС") is null && groups.Find("31 ИС")!.Students.SequenceEqual(students.Students),
+                "Переименование и запись студентов откатились вместе.");
+        }
+    }),
     ("Два бланка содержат таблицу нужного вида", () =>
     {
         foreach (var kind in new[] { StatementKind.Exam, StatementKind.CurrentControl })
         {
             string path = Path.Combine(scratch, kind + ".docx");
             using (var output = File.Create(path))
-                StatementWriter.Write(output, new Statement(students, "09.02.11 Информационные системы",
+                StatementWriter.Write(output, new Statement(students with { Students = students.Students.Reverse().ToArray() },
+                    "09.02.11 Информационные системы",
                     3, 1, "2026/2027", discipline, kind));
             using var doc = WordprocessingDocument.Open(path, false);
             string? error = new OpenXmlValidator().Validate(doc).Select(e => e.Description).FirstOrDefault();
@@ -103,7 +189,8 @@ var checks = new (string Name, Action Run)[]
             Is(body.InnerText.Contains(exam ? "ЭКЗАМЕНАЦИОННАЯ ВЕДОМОСТЬ" : "ИТОГ ТЕКУЩЕГО КОНТРОЛЯ"), "Заголовок формы.");
             Is(body.InnerText.Contains("Семестр 1") && body.InnerText.Contains("2026/2027"), "Семестр и учебный год.");
             Is(rows.Length == 3 && rows[0].Elements<TableCell>().Count() == (exam ? 5 : 4), "Колонки и число строк.");
-            Is(rows[1].Elements<TableCell>().ElementAt(exam ? 2 : 1).InnerText == students.Students[0], "Порядок строк.");
+            Is(rows.Skip(1).Select(row => row.Elements<TableCell>().ElementAt(exam ? 2 : 1).InnerText)
+                .SequenceEqual(students.Students), "ФИО в бланке идут по алфавиту независимо от исходного порядка.");
             Is(rows[1].Elements<TableCell>().TakeLast(2).All(c => c.InnerText.Length == 0), "Отметки и подписи пустые.");
         }
     }),

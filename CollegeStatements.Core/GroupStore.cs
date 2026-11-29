@@ -47,61 +47,141 @@ public sealed class GroupStore
     public StudentGroup? Find(string name)
     {
         using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = """
+        return Find(connection, null, Key(name));
+    }
+
+    public bool TryAdd(StudentGroup group)
+    {
+        if (group.Students.Count == 0)
+            throw new InvalidDataException("Для импорта нужен список студентов.");
+
+        return Save(group).Result == GroupSaveResult.Saved;
+    }
+
+    public (GroupSaveResult Result, StudentGroup? Group) Save(StudentGroup group, StudentGroup? original = null)
+    {
+        string name = PlanReader.Clean(group.Name);
+        if (name.Length == 0)
+            throw new InvalidDataException("Введите название группы.");
+
+        string[] students = group.Students.Select(PlanReader.Clean).ToArray();
+        if (students.Any(string.IsNullOrWhiteSpace))
+            throw new InvalidDataException("Укажите ФИО каждого студента.");
+
+        string key = Key(name);
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+
+        if (original is null)
+        {
+            if (!InsertGroup(connection, transaction, key, name)) return (GroupSaveResult.NameInUse, null);
+        }
+        else
+        {
+            string originalKey = Key(original.Name);
+            if (!Matches(Find(connection, transaction, originalKey), original))
+                return (GroupSaveResult.Stale, null);
+
+            if (key == originalKey)
+            {
+                using var update = ForGroup(connection, transaction, key, """
+                    UPDATE student_groups SET name = $name WHERE group_key = $key;
+                    DELETE FROM students WHERE group_key = $key;
+                    """);
+                update.Parameters.AddWithValue("$name", name);
+                update.ExecuteNonQuery();
+            }
+            else
+            {
+                if (!InsertGroup(connection, transaction, key, name)) return (GroupSaveResult.NameInUse, null);
+                DeleteGroup(connection, transaction, originalKey);
+            }
+        }
+
+        InsertStudents(connection, transaction, key, students);
+        var saved = new StudentGroup(name, StudentNames.Sort(students));
+        transaction.Commit();
+        return (GroupSaveResult.Saved, saved);
+    }
+
+    public bool TryDelete(StudentGroup original)
+    {
+        using var connection = Open();
+        using var transaction = connection.BeginTransaction();
+        string key = Key(original.Name);
+        if (!Matches(Find(connection, transaction, key), original)) return false;
+
+        DeleteGroup(connection, transaction, key);
+        transaction.Commit();
+        return true;
+    }
+
+    private static StudentGroup? Find(SqliteConnection connection, SqliteTransaction? transaction, string key)
+    {
+        using var command = ForGroup(connection, transaction, key, """
             SELECT g.name, s.full_name
             FROM student_groups g
-            JOIN students s USING (group_key)
+            LEFT JOIN students s USING (group_key)
             WHERE g.group_key = $key
             ORDER BY s.list_position
-            """;
-        command.Parameters.AddWithValue("$key", Key(name));
+            """);
         using var reader = command.ExecuteReader();
         if (!reader.Read()) return null;
 
         string groupName = reader.GetString(0);
         var students = new List<string>();
-        do { students.Add(reader.GetString(1)); } while (reader.Read());
-        return new StudentGroup(groupName, students);
+        do
+        {
+            if (!reader.IsDBNull(1)) students.Add(reader.GetString(1));
+        } while (reader.Read());
+        return new StudentGroup(groupName, StudentNames.Sort(students));
     }
 
-    public bool TryAdd(StudentGroup group)
-    {
-        string name = PlanReader.Clean(group.Name);
-        string[] students = group.Students.Select(value => PlanReader.Clean(value)).ToArray();
-        if (name.Length == 0 || students.Length == 0 || students.Any(string.IsNullOrWhiteSpace))
-            throw new InvalidDataException("Для сохранения нужны группа и ФИО всех студентов.");
+    private static bool Matches(StudentGroup? actual, StudentGroup original) =>
+        actual is not null && actual.Name == original.Name
+            && actual.Students.SequenceEqual(StudentNames.Sort(original.Students), StringComparer.Ordinal);
 
-        string key = Key(name);
-        using var connection = Open();
-        using var transaction = connection.BeginTransaction();
-        using var insertGroup = connection.CreateCommand();
-        insertGroup.Transaction = transaction;
-        insertGroup.CommandText = """
+    private static bool InsertGroup(SqliteConnection connection, SqliteTransaction transaction, string key, string name)
+    {
+        using var command = ForGroup(connection, transaction, key, """
             INSERT INTO student_groups(group_key, name) VALUES($key, $name)
             ON CONFLICT(group_key) DO NOTHING
-            """;
-        insertGroup.Parameters.AddWithValue("$key", key);
-        insertGroup.Parameters.AddWithValue("$name", name);
-        if (insertGroup.ExecuteNonQuery() == 0) return false;
+            """);
+        command.Parameters.AddWithValue("$name", name);
+        return command.ExecuteNonQuery() == 1;
+    }
 
-        using var insertStudent = connection.CreateCommand();
-        insertStudent.Transaction = transaction;
-        insertStudent.CommandText = """
+    private static void InsertStudents(SqliteConnection connection, SqliteTransaction transaction, string key, string[] students)
+    {
+        using var command = ForGroup(connection, transaction, key, """
             INSERT INTO students(group_key, list_position, full_name) VALUES($key, $position, $name)
-            """;
-        insertStudent.Parameters.AddWithValue("$key", key);
-        var position = insertStudent.Parameters.Add("$position", SqliteType.Integer);
-        var studentName = insertStudent.Parameters.Add("$name", SqliteType.Text);
+            """);
+        var position = command.Parameters.Add("$position", SqliteType.Integer);
+        var studentName = command.Parameters.Add("$name", SqliteType.Text);
         for (int i = 0; i < students.Length; i++)
         {
             position.Value = i;
             studentName.Value = students[i];
-            insertStudent.ExecuteNonQuery();
+            command.ExecuteNonQuery();
         }
+    }
 
-        transaction.Commit();
-        return true;
+    private static void DeleteGroup(SqliteConnection connection, SqliteTransaction transaction, string key)
+    {
+        using var command = ForGroup(connection, transaction, key, """
+            DELETE FROM students WHERE group_key = $key;
+            DELETE FROM student_groups WHERE group_key = $key;
+            """);
+        command.ExecuteNonQuery();
+    }
+
+    private static SqliteCommand ForGroup(SqliteConnection connection, SqliteTransaction? transaction, string key, string sql)
+    {
+        var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = sql;
+        command.Parameters.AddWithValue("$key", key);
+        return command;
     }
 
     private SqliteConnection Open()

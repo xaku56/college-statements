@@ -63,17 +63,18 @@ public static class StatementWriter
             header.Append(Cell(headers[i], widths[i], JustificationValues.Center));
         table.Append(header);
 
-        for (int i = 0; i < group.Students.Count; i++)
+        string[] students = StudentNames.Sort(group.Students);
+        for (int i = 0; i < students.Length; i++)
         {
             var row = new TableRow(new TableRowProperties(new CantSplit(),
                 new TableRowHeight { Val = 300U, HeightType = HeightRuleValues.AtLeast }));
             row.Append(Cell($"{i + 1}.", widths[0], JustificationValues.Center));
             if (exam) row.Append(Cell("", widths[1], JustificationValues.Center));
             int nameColumn = exam ? 2 : 1;
-            row.Append(Cell(group.Students[i], widths[nameColumn], JustificationValues.Left),
+            row.Append(Cell(students[i], widths[nameColumn], JustificationValues.Left),
                 Cell("", widths[nameColumn + 1], JustificationValues.Center),
                 Cell("", widths[nameColumn + 2], JustificationValues.Center));
-            if (i == group.Students.Count - 1)
+            if (i == students.Length - 1)
                 foreach (var paragraph in row.Descendants<Paragraph>())
                     paragraph.ParagraphProperties!.PrependChild(new KeepNext());
             table.Append(row);
