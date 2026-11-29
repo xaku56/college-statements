@@ -1,0 +1,281 @@
+using CollegeStatements.Core;
+using Microsoft.Win32;
+using System.IO;
+using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Controls;
+
+namespace CollegeStatements.App;
+
+public partial class MainWindow : Window
+{
+    private GroupStore? groups;
+    private SemesterPlan? plan;
+    private List<SubjectRow> rows = [];
+    private string? excelPath;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        CourseBox.ItemsSource = new[] { 1, 2, 3, 4 };
+        SemesterBox.ItemsSource = new[] { 1, 2 };
+        CourseBox.SelectedIndex = 0;
+        SemesterBox.SelectedIndex = 0;
+        var now = DateTime.Today;
+        int year = now.Month >= 9 ? now.Year : now.Year - 1;
+        AcademicYear.Text = $"{year}/{year + 1}";
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            groups = new GroupStore(Path.Combine(root, "CollegeStatements", "groups.sqlite"));
+            RefreshGroups();
+        }
+        catch (Exception error)
+        {
+            ShowError("Не удалось открыть базу групп.", error);
+        }
+    }
+
+    private void OnChooseExcel(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Выберите учебный план",
+            Filter = "Книги Excel (*.xls;*.xlsx)|*.xls;*.xlsx"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        excelPath = dialog.FileName;
+        string fileName = Path.GetFileName(excelPath);
+        PlanFile.Text = fileName;
+        var period = Regex.Match(fileName, @"(?<!\d)(\d{4}|\d{2})\s*[-–_]\s*(\d{4}|\d{2})(?!\d)");
+        if (period.Success)
+        {
+            int start = int.Parse(period.Groups[1].Value);
+            int end = int.Parse(period.Groups[2].Value);
+            if (start < 100) start += 2000;
+            if (end < 100) end += 2000;
+            if (end == start + 1) AcademicYear.Text = $"{start}/{end}";
+        }
+
+        var course = Regex.Match(fileName, @"(?<!\d)([1-4])\s*курс", RegexOptions.IgnoreCase);
+        if (int.TryParse(course.Groups[1].Value, out int suggested) && !Equals(CourseBox.SelectedItem, suggested))
+            CourseBox.SelectedItem = suggested;
+        else
+            LoadPlan();
+    }
+
+    private void OnPeriodChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded) LoadPlan();
+    }
+
+    private void LoadPlan()
+    {
+        if (excelPath is null || CourseBox.SelectedItem is not int course || SemesterBox.SelectedItem is not int semester)
+            return;
+
+        plan = null;
+        rows = [];
+        try
+        {
+            plan = PlanReader.Read(excelPath, course, semester);
+            rows = plan.Subjects.Select(subject => new SubjectRow(subject)).ToList();
+            SpecialtyText.Text = plan.Specialty;
+            StatusText.Text = rows.Count == 0
+                ? "В выбранном семестре нет предметов."
+                : "Отметьте нужные предметы. Если ИТК назначен, его можно выбрать в колонке «Ведомость».";
+        }
+        catch (Exception error)
+        {
+            SpecialtyText.Text = "Предметы";
+            StatusText.Text = $"Не удалось прочитать выбранный семестр. {error.Message}";
+        }
+
+        foreach (var row in rows)
+            row.PropertyChanged += (_, _) => UpdateExportButton();
+
+        SubjectsTable.ItemsSource = rows;
+        UpdateExportButton();
+    }
+
+    private void OnImportWord(object sender, RoutedEventArgs e)
+    {
+        if (groups is null) return;
+        var dialog = new OpenFileDialog
+        {
+            Title = "Выберите список студентов",
+            Filter = "Документ Word (*.docx)|*.docx"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        try
+        {
+            var group = RosterReader.Read(dialog.FileName);
+            if (groups.Find(group.Name) is not null)
+            {
+                RefreshGroups(group.Name);
+                StatusText.Text = $"Группа {group.Name} уже есть в базе. Открыт сохранённый список.";
+                return;
+            }
+
+            if (!ConfirmImport(group)) return;
+            bool saved = groups.TryAdd(group);
+            RefreshGroups(group.Name);
+            StatusText.Text = saved
+                ? $"Группа {group.Name} добавлена. Студентов: {group.Students.Count}."
+                : $"Группа {group.Name} уже есть в базе. Открыт сохранённый список.";
+        }
+        catch (Exception error)
+        {
+            ShowError("Не удалось импортировать список студентов.", error);
+        }
+    }
+
+    private bool ConfirmImport(StudentGroup group)
+    {
+        var panel = new DockPanel { Margin = new Thickness(18), LastChildFill = true };
+        var heading = new TextBlock
+        {
+            Text = $"Группа {group.Name} из шапки документа\nСтудентов: {group.Students.Count}",
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        DockPanel.SetDock(heading, Dock.Top);
+        panel.Children.Add(heading);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var cancel = new Button { Content = "Отмена", IsCancel = true, Margin = new Thickness(0, 0, 8, 0) };
+        var save = new Button { Content = "Сохранить группу", IsDefault = true };
+        buttons.Children.Add(cancel);
+        buttons.Children.Add(save);
+        DockPanel.SetDock(buttons, Dock.Bottom);
+        panel.Children.Add(buttons);
+        panel.Children.Add(new ListBox { ItemsSource = group.Students });
+
+        var preview = new Window
+        {
+            Owner = this, Title = "Проверка состава группы", WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ShowInTaskbar = false, Width = 480, Height = 485, MinWidth = 410, MinHeight = 330,
+            FontFamily = FontFamily, FontSize = FontSize, Content = panel
+        };
+        save.Click += (_, _) => preview.DialogResult = true;
+        return preview.ShowDialog() == true;
+    }
+
+    private void RefreshGroups(string? selected = null)
+    {
+        selected ??= GroupBox.SelectedItem as string;
+        if (groups is null) return;
+        var names = groups.List();
+        GroupBox.ItemsSource = names;
+        GroupBox.SelectedItem = selected ?? (names.Count == 1 ? names[0] : null);
+    }
+
+    private void OnGroupChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        var group = GroupBox.SelectedItem as string;
+        try
+        {
+            int? count = group is null ? null : groups?.Find(group)?.Students.Count;
+            GroupDetails.Text = count is int n ? $"Студентов в группе: {n}" : "";
+        }
+        catch (Exception error)
+        {
+            ShowError("Не удалось прочитать состав группы.", error);
+        }
+
+        UpdateExportButton();
+    }
+
+    private void UpdateExportButton() =>
+        ExportButton.IsEnabled = plan is not null && GroupBox.SelectedItem is string
+            && rows.Any(row => row.Selected && row.Kind != StatementKind.None);
+
+    private void OnExport(object sender, RoutedEventArgs e)
+    {
+        if (plan is null || groups is null || GroupBox.SelectedItem is not string groupName
+            || CourseBox.SelectedItem is not int course || SemesterBox.SelectedItem is not int semester) return;
+
+        string academicYear = AcademicYear.Text.Trim();
+        var year = Regex.Match(academicYear, @"^(\d{4})/(\d{4})$");
+        if (!year.Success || int.Parse(year.Groups[2].Value) != int.Parse(year.Groups[1].Value) + 1)
+        {
+            StatusText.Text = "Введите учебный год в формате 2026/2027.";
+            AcademicYear.Focus();
+            return;
+        }
+
+        var selected = rows.Where(row => row.Selected).ToArray();
+        if (selected.Length == 0 || selected.Any(row => row.Kind == StatementKind.None))
+        {
+            StatusText.Text = "Выберите вид ведомости для каждого отмеченного предмета.";
+            return;
+        }
+
+        var dialog = new OpenFolderDialog { Title = "Выберите папку для сохранения ведомостей" };
+        if (dialog.ShowDialog(this) != true) return;
+
+        string? output = null;
+        int saved = 0;
+        try
+        {
+            var group = groups.Find(groupName)
+                ?? throw new InvalidDataException("Выбранная группа отсутствует в базе.");
+            var docs = selected.Select(row =>
+            {
+                using var buffer = new MemoryStream();
+                StatementWriter.Write(buffer, new Statement(group, plan.Specialty, course, semester,
+                    academicYear, row.Subject, row.Kind));
+                return buffer.ToArray();
+            }).ToArray();
+
+            string unique = Guid.NewGuid().ToString("N")[..6];
+            output = Path.Combine(dialog.FolderName,
+                $"Ведомости {FileNamePart(group.Name, 20)} {DateTime.Now:yyyy-MM-dd HH-mm-ss} {unique}");
+            Directory.CreateDirectory(output);
+            for (int i = 0; i < selected.Length; i++)
+            {
+                var row = selected[i];
+                string type = row.Kind == StatementKind.Exam ? "Экзамен" : "ИТК";
+                string file = $"{i + 1:00} {FileNamePart(row.Code, 20)} {FileNamePart(row.Name, 65)} — {type}.docx";
+                string path = Path.Combine(output, file);
+                string pending = path + ".tmp";
+                File.WriteAllBytes(pending, docs[i]);
+                File.Move(pending, path);
+                saved++;
+            }
+            StatusText.Text = $"Готово. Документов: {saved}. {output}";
+            MessageBox.Show(this, StatusText.Text, "Ведомости сохранены", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception error)
+        {
+            string message = saved > 0
+                ? $"Сохранено документов: {saved} из {selected.Length}.\n{output}"
+                : "Не удалось сохранить ведомости.";
+            ShowError(message, error);
+        }
+    }
+
+    private static string FileNamePart(string value, int limit)
+    {
+        string clean = string.Join(" ", value.Split(Path.GetInvalidFileNameChars(),
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        return clean[..Math.Min(clean.Length, limit)].TrimEnd(' ', '.');
+    }
+
+    private void ShowError(string message, Exception error)
+    {
+        StatusText.Text = message;
+        MessageBox.Show(this, $"{message}\n\n{error.Message}", "Ведомости САСК",
+            MessageBoxButton.OK, MessageBoxImage.Error);
+    }
+}

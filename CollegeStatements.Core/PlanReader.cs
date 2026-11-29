@@ -1,0 +1,207 @@
+using ExcelDataReader;
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace CollegeStatements.Core;
+
+public static partial class PlanReader
+{
+    public static SemesterPlan Read(string path, int course, int semester)
+    {
+        if (course is < 1 or > 4 || semester is < 1 or > 2)
+            throw new ArgumentOutOfRangeException(nameof(course), "Выберите курс от 1 до 4 и семестр 1 или 2.");
+
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = ExcelReaderFactory.CreateReader(stream);
+        var sheets = new Dictionary<string, List<object?[]>>(StringComparer.OrdinalIgnoreCase);
+        do
+        {
+            string sheet = reader.Name.Trim();
+            if (sheet is not ("Титул" or "План" or "Комплексные")) continue;
+            var rows = new List<object?[]>();
+            while (reader.Read())
+            {
+                var values = new object[reader.FieldCount];
+                reader.GetValues(values);
+                rows.Add(values);
+            }
+            sheets.Add(sheet, rows);
+        } while (reader.NextResult());
+
+        if (!sheets.TryGetValue("План", out var plan) || !sheets.TryGetValue("Титул", out var title))
+            throw new InvalidDataException("В книге должны быть листы «Титул» и «План».");
+
+        int globalSemester = (course - 1) * 2 + semester;
+        var complex = sheets.TryGetValue("Комплексные", out var complexRows)
+            ? ReadComplex(complexRows, globalSemester)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        return new SemesterPlan(ReadSpecialty(title), ReadSubjects(plan, globalSemester, complex));
+    }
+
+    private static string ReadSpecialty(List<object?[]> title)
+    {
+        foreach (var row in title)
+        {
+            for (int i = 0; i < row.Length; i++)
+            {
+                string code = Cell(row, i);
+                if (!SpecialtyCode().IsMatch(code)) continue;
+                string name = row.Skip(i + 1).Select(value => Clean(value)).FirstOrDefault(s => s.Length > 0) ?? "";
+                if (name.Length > 0) return $"{code} {name}";
+            }
+        }
+
+        throw new InvalidDataException("На листе «Титул» не найдены код и название специальности.");
+    }
+
+    private static List<Subject> ReadSubjects(List<object?[]> plan, int semester,
+        Dictionary<string, string> complex)
+    {
+        int headerIndex = plan.FindIndex(row => Column(row, "Экзамены") >= 0 && Column(row, "Зачеты") >= 0);
+        if (headerIndex < 0)
+            throw new InvalidDataException("На листе «План» не найдены колонки форм аттестации.");
+
+        var header = plan[headerIndex];
+        int start = Column(header, $"Семестр {semester}");
+        if (start < 0)
+            throw new InvalidDataException($"В этом плане отсутствует семестр {semester}.");
+
+        int exam = Column(header, "Экзамены");
+        int credit = Column(header, "Зачеты");
+        int gradedCredit = Column(header, "Диффер. зачеты");
+        int project = Column(header, "Курсовые проекты");
+        int coursework = Column(header, "Курсовые работы");
+        int check = Column(header, "Контрольные работы");
+        int other = Column(header, "Другие");
+
+        var subjects = new List<Subject>();
+        foreach (var row in plan.Skip(headerIndex + 1))
+        {
+            string code = NormalizeCode(Cell(row, 0));
+            string name = Cell(row, 1);
+            if (!SubjectCode().IsMatch(code) || name.Length == 0 || SpecialRow().IsMatch(code))
+                continue;
+
+            bool hasHours = HasHours(row, start);
+            bool hasExam = IncludesSemester(Cell(row, exam), semester);
+            bool hasCredit = IncludesSemester(Cell(row, credit), semester);
+            bool hasGradedCredit = IncludesSemester(Cell(row, gradedCredit), semester);
+            bool hasCoursework = IncludesSemester(Cell(row, project), semester)
+                || IncludesSemester(Cell(row, coursework), semester);
+            bool hasCheck = IncludesSemester(Cell(row, check), semester);
+            string otherCell = Cell(row, other);
+            bool hasOther = IncludesSemester(otherCell, semester);
+            bool mentionsItk = Itk().IsMatch(otherCell);
+            bool hasExplicitItk = mentionsItk && hasOther;
+            bool hasUnassignedItk = mentionsItk && !SemesterNumber().IsMatch(otherCell);
+
+            complex.TryGetValue(code, out string? complexAssessment);
+            if (!hasHours && !hasExam && !hasCredit && !hasGradedCredit && !hasCoursework
+                && !hasCheck && !hasOther && !hasExplicitItk && complexAssessment is null)
+                continue;
+
+            var assessments = new List<string>();
+            if (complexAssessment is not null) assessments.Add(complexAssessment);
+            if (hasExam && complexAssessment is null) assessments.Add("Экзамен");
+            if (hasCredit && complexAssessment is null) assessments.Add("Зачёт");
+            if (hasGradedCredit && complexAssessment is null) assessments.Add("Дифзачёт");
+            if (hasCoursework) assessments.Add("Курсовая работа / проект");
+            if (hasCheck) assessments.Add("Контрольная работа");
+            if (hasExplicitItk) assessments.Add("ИТК");
+            else if (hasUnassignedItk) assessments.Add("ИТК без номера семестра");
+            else if (hasOther) assessments.Add("Другая форма контроля");
+
+            bool ordinaryExam = hasExam && complexAssessment is null;
+            bool allowsItk = complexAssessment is null && !hasCredit && !hasGradedCredit
+                && (hasExplicitItk || (hasHours && !hasCoursework && !hasCheck));
+            StatementKind suggested = ordinaryExam ? StatementKind.Exam :
+                hasExplicitItk && allowsItk ? StatementKind.CurrentControl : StatementKind.None;
+            subjects.Add(new Subject(code, name,
+                assessments.Count == 0 ? "Форма не указана" : string.Join(", ", assessments),
+                suggested, allowsItk));
+        }
+        return subjects;
+    }
+
+    private static Dictionary<string, string> ReadComplex(List<object?[]> rows, int semester)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string currentAssessment = "Комплексная аттестация";
+        int currentSemester = 0;
+        foreach (var row in rows.Skip(1))
+        {
+            if (int.TryParse(Cell(row, 1), out _))
+            {
+                string name = Cell(row, 3);
+                currentAssessment = name.Length > 0 ? name : "Комплексная аттестация";
+                int.TryParse(Cell(row, 4), out currentSemester);
+            }
+
+            int rowSemester = int.TryParse(Cell(row, 6).Trim('[', ']'), out int value)
+                ? value : currentSemester;
+            if (rowSemester != semester) continue;
+
+            var code = EmbeddedSubjectCode().Match(Cell(row, 7));
+            if (code.Success)
+                result[NormalizeCode(code.Value)] = currentAssessment;
+        }
+        return result;
+    }
+
+    private static bool HasHours(object?[] row, int start) =>
+        start >= 0 && double.TryParse(Cell(row, start).Replace(',', '.'), NumberStyles.Float,
+            CultureInfo.InvariantCulture, out double hours) && hours > 0;
+
+    private static bool IncludesSemester(string value, int semester)
+    {
+        char digit = (char)('0' + semester);
+        foreach (Match match in SemesterNumber().Matches(value))
+        {
+            string code = match.Value;
+            if (code.Contains(digit)) return true;
+
+            // The plans use both compact lists ("348") and inclusive ranges ("3-7").
+            string[] range = code.Split(['-', '–', '—'], StringSplitOptions.TrimEntries);
+            if (range is [var first, var last] && first.Length == 1 && last.Length == 1
+                && digit >= first[0] && digit <= last[0])
+                return true;
+        }
+        return false;
+    }
+
+    private static int Column(object?[] row, string label) =>
+        Array.FindIndex(row, value => Clean(value).Replace('ё', 'е')
+            .Equals(label, StringComparison.OrdinalIgnoreCase));
+
+    private static string Cell(object?[] row, int column) =>
+        column >= 0 && column < row.Length ? Clean(row[column]) : "";
+
+    internal static string Clean(object? value) =>
+        WhiteSpace().Replace(Convert.ToString(value, CultureInfo.InvariantCulture) ?? "", " ").Trim();
+
+    private static string NormalizeCode(string code) =>
+        WhiteSpace().Replace(code, "").ToUpperInvariant();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex WhiteSpace();
+
+    [GeneratedRegex(@"^\d{2}\.\d{2}\.\d{2}$")]
+    private static partial Regex SpecialtyCode();
+
+    [GeneratedRegex(@"^[А-ЯЁA-Z][А-ЯЁA-Z.]*\.\d{1,3}(?:\.\d{1,3})*$")]
+    private static partial Regex SubjectCode();
+
+    [GeneratedRegex(@"^[А-ЯЁA-Z][А-ЯЁA-Z.]*\.\d{1,3}(?:\.\d{1,3})*(?=\s|$)", RegexOptions.IgnoreCase)]
+    private static partial Regex EmbeddedSubjectCode();
+
+    [GeneratedRegex(@"^(?:ПМ|УП|ПП|ПДП|ГИА|ДЭ|ЭК)(?:\.|$)")]
+    private static partial Regex SpecialRow();
+
+    [GeneratedRegex(@"(?<![\d.])[1-8]+(?:\s*[-–—]\s*[1-8]+)?(?![\d.]|\s*%)")]
+    private static partial Regex SemesterNumber();
+
+    [GeneratedRegex(@"\b(?:ИТК|итог\w*\s+текущ\w*\s+контрол\w*)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex Itk();
+}
