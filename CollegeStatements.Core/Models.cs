@@ -1,11 +1,11 @@
 namespace CollegeStatements.Core;
 
-public enum StatementKind { None, Exam, Credit, GradedCredit, CourseProject, CurrentControl }
+public enum StatementKind { None, Exam, Credit, GradedCredit, ComplexGradedCredit, CourseProject, CurrentControl }
 
 public enum GroupSaveResult { Saved, NameInUse, Stale }
 
 public sealed record Subject(string Code, string Name, string Assessment, StatementKind Suggested,
-    bool AllowsCurrentControl);
+    bool AllowsCurrentControl, IReadOnlyList<string>? ComponentNames = null);
 
 public sealed record SemesterPlan(string Specialty, IReadOnlyList<Subject> Subjects);
 

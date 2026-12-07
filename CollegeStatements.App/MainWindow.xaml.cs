@@ -15,6 +15,7 @@ public partial class MainWindow : Window
     private string? excelPath;
     private bool groupHasStudents;
     private bool refreshingGroups;
+    private bool updatingSelectAll;
 
     public MainWindow()
     {
@@ -117,20 +118,62 @@ public partial class MainWindow : Window
 
         try
         {
-            var group = RosterReader.Read(dialog.FileName);
-            if (groups.Find(group.Name) is not null)
+            var imported = RosterReader.ReadAll(dialog.FileName);
+            if (imported.Count == 1)
             {
+                // TODO: legacy single-group import flow — можно упростить после полного перехода на общий файл списков.
+                var group = imported[0];
+                if (groups.Find(group.Name) is not null)
+                {
+                    RefreshGroups(group.Name);
+                    StatusText.Text = $"Группа {group.Name} уже есть в базе. Открыт сохранённый список.";
+                    return;
+                }
+
+                if (!ConfirmImport(group)) return;
+                bool saved = groups.TryAdd(group);
                 RefreshGroups(group.Name);
-                StatusText.Text = $"Группа {group.Name} уже есть в базе. Открыт сохранённый список.";
+                StatusText.Text = saved
+                    ? $"Группа {group.Name} добавлена. Студентов: {group.Students.Count}."
+                    : $"Группа {group.Name} уже есть в базе. Открыт сохранённый список.";
                 return;
             }
 
-            if (!ConfirmImport(group)) return;
-            bool saved = groups.TryAdd(group);
-            RefreshGroups(group.Name);
-            StatusText.Text = saved
-                ? $"Группа {group.Name} добавлена. Студентов: {group.Students.Count}."
-                : $"Группа {group.Name} уже есть в базе. Открыт сохранённый список.";
+            var existingByName = new Dictionary<string, StudentGroup>(StringComparer.OrdinalIgnoreCase);
+            foreach (var group in imported)
+            {
+                var found = groups.Find(group.Name);
+                if (found is not null) existingByName[group.Name] = found;
+            }
+
+            if (!ConfirmBulkImport(imported, existingByName.Keys, out bool updateExisting)) return;
+
+            int added = 0;
+            int updated = 0;
+            int skipped = 0;
+            foreach (var group in imported)
+            {
+                if (groups.TryAdd(group))
+                {
+                    added++;
+                    continue;
+                }
+
+                if (!updateExisting)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                var current = groups.Find(group.Name);
+                if (current is not null && groups.Save(group, current).Result == GroupSaveResult.Saved)
+                    updated++;
+                else
+                    skipped++;
+            }
+
+            RefreshGroups(GroupBox.SelectedItem as string ?? imported[0].Name);
+            StatusText.Text = $"Импорт завершён. Добавлено: {added}, обновлено: {updated}, пропущено: {skipped}.";
         }
         catch (Exception error)
         {
@@ -188,6 +231,67 @@ public partial class MainWindow : Window
         return preview.ShowDialog() == true;
     }
 
+    private bool ConfirmBulkImport(IReadOnlyList<StudentGroup> imported, ICollection<string> existingNames,
+        out bool updateExisting)
+    {
+        var existingSet = new HashSet<string>(existingNames, StringComparer.OrdinalIgnoreCase);
+        int existingCount = imported.Count(g => existingSet.Contains(g.Name));
+        int newCount = imported.Count - existingCount;
+
+        var panel = new DockPanel { Margin = new Thickness(18), LastChildFill = true };
+        var heading = new TextBlock
+        {
+            Text = $"Найдено групп в файле: {imported.Count} (новых: {newCount}, уже в базе: {existingCount})",
+            Margin = new Thickness(0, 0, 0, 12),
+            TextWrapping = TextWrapping.Wrap
+        };
+        DockPanel.SetDock(heading, Dock.Top);
+        panel.Children.Add(heading);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 12, 0, 0)
+        };
+        var cancel = new Button { Content = "Отмена", IsCancel = true, Margin = new Thickness(0, 0, 8, 0) };
+        var save = new Button { Content = "Импортировать", IsDefault = true };
+        buttons.Children.Add(cancel);
+        buttons.Children.Add(save);
+        DockPanel.SetDock(buttons, Dock.Bottom);
+        panel.Children.Add(buttons);
+
+        CheckBox? overwriteBox = null;
+        if (existingCount > 0)
+        {
+            overwriteBox = new CheckBox
+            {
+                Content = $"Обновить состав уже существующих групп ({existingCount})",
+                IsChecked = false,
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            DockPanel.SetDock(overwriteBox, Dock.Bottom);
+            panel.Children.Add(overwriteBox);
+        }
+
+        var items = imported.Select(g =>
+        {
+            string status = existingSet.Contains(g.Name) ? "уже в базе" : "новая";
+            return $"{g.Name} — студентов: {g.Students.Count} ({status})";
+        }).ToArray();
+        panel.Children.Add(new ListBox { ItemsSource = items });
+
+        var preview = new Window
+        {
+            Owner = this, Title = "Импорт групп из Word", WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ShowInTaskbar = false, Width = 520, Height = 520, MinWidth = 440, MinHeight = 360,
+            FontFamily = FontFamily, FontSize = FontSize, Content = panel
+        };
+        save.Click += (_, _) => preview.DialogResult = true;
+        bool confirmed = preview.ShowDialog() == true;
+        updateExisting = overwriteBox?.IsChecked == true;
+        return confirmed;
+    }
+
     private void RefreshGroups(string? selected = null)
     {
         selected ??= GroupBox.SelectedItem as string;
@@ -231,9 +335,49 @@ public partial class MainWindow : Window
         UpdateExportButton();
     }
 
-    private void UpdateExportButton() =>
+    private void OnSelectAllClick(object sender, RoutedEventArgs e)
+    {
+        if (updatingSelectAll) return;
+        bool check = SelectAllCheck.IsChecked == true;
+        updatingSelectAll = true;
+        try
+        {
+            foreach (var row in rows)
+            {
+                if (row.CanExport)
+                    row.Selected = check;
+            }
+        }
+        finally
+        {
+            updatingSelectAll = false;
+        }
+        UpdateExportButton();
+    }
+
+    private void UpdateExportButton()
+    {
         ExportButton.IsEnabled = plan is not null && groupHasStudents
             && rows.Any(row => row.Selected && row.Kind != StatementKind.None);
+
+        if (updatingSelectAll) return;
+        updatingSelectAll = true;
+        try
+        {
+            var exportable = rows.Where(row => row.CanExport).ToArray();
+            SelectAllCheck.IsEnabled = exportable.Length > 0;
+            if (exportable.Length == 0 || exportable.All(row => !row.Selected))
+                SelectAllCheck.IsChecked = false;
+            else if (exportable.All(row => row.Selected))
+                SelectAllCheck.IsChecked = true;
+            else
+                SelectAllCheck.IsChecked = null;
+        }
+        finally
+        {
+            updatingSelectAll = false;
+        }
+    }
 
     private void OnExport(object sender, RoutedEventArgs e)
     {
@@ -256,9 +400,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dialog = new OpenFolderDialog { Title = "Выберите папку для сохранения ведомостей" };
-        if (dialog.ShowDialog(this) != true) return;
-
+        bool singleFile = SingleFileCheck.IsChecked == true;
         string? output = null;
         int saved = 0;
         try
@@ -268,11 +410,38 @@ public partial class MainWindow : Window
             if (group.Students.Count == 0)
                 throw new InvalidDataException("Добавьте студентов в выбранную группу.");
 
-            var docs = selected.Select(row =>
+            var statements = selected.Select(row =>
+                new Statement(group, plan.Specialty, course, semester, academicYear, row.Subject, row.Kind)).ToArray();
+
+            if (singleFile)
+            {
+                var saveDialog = new SaveFileDialog
+                {
+                    Title = "Сохранить ведомости в один файл",
+                    Filter = "Документ Word (*.docx)|*.docx",
+                    FileName = $"Ведомости {FileNamePart(group.Name, 20)} {DateTime.Now:yyyy-MM-dd}.docx"
+                };
+                if (saveDialog.ShowDialog(this) != true) return;
+
+                using var buffer = new MemoryStream();
+                StatementWriter.WriteAll(buffer, statements);
+                output = saveDialog.FileName;
+                string pending = output + ".tmp";
+                File.WriteAllBytes(pending, buffer.ToArray());
+                File.Move(pending, output, overwrite: true);
+                saved = statements.Length;
+                StatusText.Text = $"Готово. Ведомостей в файле: {saved}. {output}";
+                MessageBox.Show(this, StatusText.Text, "Ведомости сохранены", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            var dialog = new OpenFolderDialog { Title = "Выберите папку для сохранения ведомостей" };
+            if (dialog.ShowDialog(this) != true) return;
+
+            var docs = statements.Select(statement =>
             {
                 using var buffer = new MemoryStream();
-                StatementWriter.Write(buffer, new Statement(group, plan.Specialty, course, semester,
-                    academicYear, row.Subject, row.Kind));
+                StatementWriter.Write(buffer, statement);
                 return buffer.ToArray();
             }).ToArray();
 
@@ -288,6 +457,7 @@ public partial class MainWindow : Window
                     StatementKind.Exam => "Экзамен",
                     StatementKind.Credit => "Зачёт",
                     StatementKind.GradedCredit => "Дифзачёт",
+                    StatementKind.ComplexGradedCredit => "Комплексный дифзачёт",
                     StatementKind.CourseProject => "Курсовой проект",
                     StatementKind.CurrentControl => "ИТК",
                     _ => throw new InvalidOperationException("Не выбран вид ведомости.")

@@ -36,7 +36,7 @@ public static partial class PlanReader
         int globalSemester = (course - 1) * 2 + semester;
         var complex = sheets.TryGetValue("Комплексные", out var complexRows)
             ? ReadComplex(complexRows, globalSemester)
-            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            : new Dictionary<string, ComplexGroup>(StringComparer.OrdinalIgnoreCase);
         return new SemesterPlan(ReadSpecialty(title), ReadSubjects(plan, globalSemester, complex));
     }
 
@@ -56,8 +56,18 @@ public static partial class PlanReader
         throw new InvalidDataException("На листе «Титул» не найдены код и название специальности.");
     }
 
+    private sealed record ComplexItem(string Code, string Name);
+
+    private sealed class ComplexGroup(int id, string assessmentName, bool isGradedCredit)
+    {
+        public int Id { get; } = id;
+        public string AssessmentName { get; } = assessmentName;
+        public bool IsGradedCredit { get; } = isGradedCredit;
+        public List<ComplexItem> Items { get; } = [];
+    }
+
     private static List<Subject> ReadSubjects(List<object?[]> plan, int semester,
-        Dictionary<string, string> complex)
+        Dictionary<string, ComplexGroup> complex)
     {
         int headerIndex = plan.FindIndex(row => Column(row, "Экзамены") >= 0 && Column(row, "Зачеты") >= 0);
         if (headerIndex < 0)
@@ -77,6 +87,7 @@ public static partial class PlanReader
         int other = Column(header, "Другие");
 
         var subjects = new List<Subject>();
+        var emittedComplex = new HashSet<int>();
         foreach (var row in plan.Skip(headerIndex + 1))
         {
             string code = NormalizeCode(Cell(row, 0));
@@ -97,16 +108,36 @@ public static partial class PlanReader
             bool hasExplicitItk = mentionsItk && hasOther;
             bool hasUnassignedItk = mentionsItk && !SemesterNumber().IsMatch(otherCell);
 
-            complex.TryGetValue(code, out string? complexAssessment);
+            complex.TryGetValue(code, out ComplexGroup? complexGroup);
             if (!hasHours && !hasExam && !hasCredit && !hasGradedCredit && !hasCoursework
-                && !hasCheck && !hasOther && !hasExplicitItk && complexAssessment is null)
+                && !hasCheck && !hasOther && !hasExplicitItk && complexGroup is null)
                 continue;
 
+            if (complexGroup is not null)
+            {
+                if (emittedComplex.Add(complexGroup.Id))
+                {
+                    string combinedCode = string.Join(", ", complexGroup.Items.Select(item => item.Code));
+                    string[] componentNames = complexGroup.Items
+                        .Select(item => PracticeCode().IsMatch(item.Code) ? $"{item.Code} {item.Name}" : item.Name)
+                        .ToArray();
+                    string combinedName = string.Join(", ", componentNames);
+                    StatementKind complexKind = complexGroup.IsGradedCredit
+                        ? StatementKind.ComplexGradedCredit
+                        : StatementKind.None;
+                    subjects.Add(new Subject(combinedCode, combinedName, complexGroup.AssessmentName,
+                        complexKind, false, componentNames));
+                }
+
+                if (hasCoursework)
+                    subjects.Add(new Subject(code, name, "Курсовая работа / проект", StatementKind.CourseProject, false));
+                continue;
+            }
+
             var assessments = new List<string>();
-            if (complexAssessment is not null) assessments.Add(complexAssessment);
-            if (hasExam && complexAssessment is null) assessments.Add("Экзамен");
-            if (hasCredit && complexAssessment is null) assessments.Add("Зачёт");
-            if (hasGradedCredit && complexAssessment is null) assessments.Add("Дифзачёт");
+            if (hasExam) assessments.Add("Экзамен");
+            if (hasCredit) assessments.Add("Зачёт");
+            if (hasGradedCredit) assessments.Add("Дифзачёт");
             if (hasCheck) assessments.Add("Контрольная работа");
             if (hasExplicitItk) assessments.Add("ИТК");
             else if (hasUnassignedItk) assessments.Add("ИТК без номера семестра");
@@ -115,15 +146,12 @@ public static partial class PlanReader
             bool onlyCoursework = hasCoursework && assessments.Count == 0;
             if (!onlyCoursework)
             {
-                bool ordinaryExam = hasExam && complexAssessment is null;
-                bool ordinaryGradedCredit = hasGradedCredit && complexAssessment is null;
-                bool ordinaryCredit = hasCredit && complexAssessment is null;
-                bool allowsItk = complexAssessment is null && !hasCredit && !hasGradedCredit
+                bool allowsItk = !hasCredit && !hasGradedCredit
                     && (hasExplicitItk || (hasHours && !hasCheck));
                 StatementKind suggested =
-                    ordinaryExam ? StatementKind.Exam :
-                    ordinaryGradedCredit ? StatementKind.GradedCredit :
-                    ordinaryCredit ? StatementKind.Credit :
+                    hasExam ? StatementKind.Exam :
+                    hasGradedCredit ? StatementKind.GradedCredit :
+                    hasCredit ? StatementKind.Credit :
                     (hasExplicitItk || assessments.Count == 0) && allowsItk ? StatementKind.CurrentControl :
                     StatementKind.None;
                 subjects.Add(new Subject(code, name,
@@ -137,27 +165,42 @@ public static partial class PlanReader
         return subjects;
     }
 
-    private static Dictionary<string, string> ReadComplex(List<object?[]> rows, int semester)
+    private static Dictionary<string, ComplexGroup> ReadComplex(List<object?[]> rows, int semester)
     {
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        string currentAssessment = "Комплексная аттестация";
+        var result = new Dictionary<string, ComplexGroup>(StringComparer.OrdinalIgnoreCase);
+        ComplexGroup? currentGroup = null;
         int currentSemester = 0;
+        int nextId = 1;
         foreach (var row in rows.Skip(1))
         {
             if (int.TryParse(Cell(row, 1), out _))
             {
+                string controlType = Cell(row, 2);
                 string name = Cell(row, 3);
-                currentAssessment = name.Length > 0 ? name : "Комплексная аттестация";
+                string assessmentName = name.Length > 0 ? name : "Комплексная аттестация";
+                bool isGradedCredit = controlType.Contains("диф", StringComparison.OrdinalIgnoreCase)
+                    || assessmentName.Contains("диф", StringComparison.OrdinalIgnoreCase);
+                currentGroup = new ComplexGroup(nextId++, assessmentName, isGradedCredit);
                 int.TryParse(Cell(row, 4), out currentSemester);
             }
+
+            if (currentGroup is null) continue;
 
             int rowSemester = int.TryParse(Cell(row, 6).Trim('[', ']'), out int value)
                 ? value : currentSemester;
             if (rowSemester != semester) continue;
 
-            var code = EmbeddedSubjectCode().Match(Cell(row, 7));
-            if (code.Success)
-                result[NormalizeCode(code.Value)] = currentAssessment;
+            string rawItem = Cell(row, 7);
+            var codeMatch = EmbeddedSubjectCode().Match(rawItem);
+            if (!codeMatch.Success) continue;
+
+            string code = NormalizeCode(codeMatch.Value);
+            string itemName = rawItem[codeMatch.Length..].Trim();
+            if (itemName.Length == 0) itemName = code;
+
+            if (currentGroup.Items.All(item => !item.Code.Equals(code, StringComparison.OrdinalIgnoreCase)))
+                currentGroup.Items.Add(new ComplexItem(code, itemName));
+            result[code] = currentGroup;
         }
         return result;
     }
@@ -210,6 +253,9 @@ public static partial class PlanReader
 
     [GeneratedRegex(@"^(?:ПМ|ГИА|ДЭ|ЭК)(?:\.|$)")]
     private static partial Regex SpecialRow();
+
+    [GeneratedRegex(@"^(?:УП|ПП|ПДП)(?:\.|$)")]
+    private static partial Regex PracticeCode();
 
     [GeneratedRegex(@"(?<![\d.])[1-8]+(?:\s*[-–—]\s*[1-8]+)?(?![\d.]|\s*%)")]
     private static partial Regex SemesterNumber();

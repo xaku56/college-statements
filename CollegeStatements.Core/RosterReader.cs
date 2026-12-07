@@ -7,49 +7,86 @@ namespace CollegeStatements.Core;
 
 public static partial class RosterReader
 {
+    // TODO: legacy single-group API — можно удалить после полного перехода на ReadAll и общий файл списков.
     public static StudentGroup Read(string path)
+    {
+        var groups = ReadAll(path);
+        if (groups.Count > 1)
+            throw new InvalidDataException("В Word-файле найдено несколько списков студентов.");
+        return groups[0];
+    }
+
+    public static IReadOnlyList<StudentGroup> ReadAll(string path)
     {
         using var document = WordprocessingDocument.Open(path, false);
         var body = document.MainDocumentPart?.Document?.Body
             ?? throw new InvalidDataException("В Word-файле отсутствует содержимое документа.");
 
-        string? group = null;
-        StudentGroup? result = null;
+        // TODO: legacy format — заголовок группы в абзаце над таблицей (можно удалить после отказа от старых файлов).
+        string? legacyParagraphGroup = null;
+        var results = new List<StudentGroup>();
         foreach (var block in body.ChildElements)
         {
             if (block is Paragraph paragraph)
-                group = ReadGroup(ParagraphText(paragraph)) ?? group;
+                legacyParagraphGroup = ReadGroup(ParagraphText(paragraph)) ?? legacyParagraphGroup;
             if (block is not Table table) continue;
 
+            string? tableGroup = null;
             var rows = table.Elements<TableRow>().ToArray();
             for (int rowIndex = 0; rowIndex < rows.Length; rowIndex++)
             {
                 var cells = rows[rowIndex].Elements<TableCell>().ToArray();
-                int column = Array.FindIndex(cells, cell => NameHeader().IsMatch(CellText(cell)));
+                int column = FindNameColumn(cells, rows, rowIndex);
                 if (column < 0)
                 {
-                    if (cells.Length == 1) group = ReadGroup(CellText(cells[0])) ?? group;
+                    if (cells.Length == 1)
+                        tableGroup = ReadGroup(CellText(cells[0])) ?? tableGroup;
+                    else
+                    {
+                        foreach (var cell in cells)
+                        {
+                            string? found = ReadGroup(CellText(cell));
+                            if (found is not null) { tableGroup = found; break; }
+                        }
+                    }
                     continue;
                 }
 
-                if (result is not null)
-                    throw new InvalidDataException("В Word-файле найдено несколько списков студентов.");
+                string? group = tableGroup ?? legacyParagraphGroup;
+                legacyParagraphGroup = null;
                 if (group is null)
-                    throw new InvalidDataException("В шапке Word-файла не найдена группа, например «Группа 21 ИС».");
+                    throw new InvalidDataException("В шапке таблицы или документа не найдена группа, например «Группа 21 ИС».");
 
                 var names = rows.Skip(rowIndex + 1)
                     .Where(row => row.Elements<TableCell>().Count() > column)
                     .Select(row => CellText(row.Elements<TableCell>().ElementAt(column)))
                     .Where(name => name.Length > 0 && !TotalRow().IsMatch(name)).ToArray();
                 if (names.Length == 0)
-                    throw new InvalidDataException("Колонка с ФИО студентов пуста.");
+                    throw new InvalidDataException($"Колонка с ФИО студентов пуста (группа {group}).");
 
-                result = new StudentGroup(group, names);
+                results.Add(new StudentGroup(group, names));
                 break;
             }
         }
 
-        return result ?? throw new InvalidDataException("Не найдена таблица с колонкой «ФИО студента».");
+        if (results.Count == 0)
+            throw new InvalidDataException("Не найдена таблица с колонкой «ФИО студента».");
+        return results;
+    }
+
+    private static int FindNameColumn(TableCell[] cells, TableRow[] rows, int rowIndex)
+    {
+        int column = Array.FindIndex(cells, cell => NameHeader().IsMatch(CellText(cell)));
+        if (column >= 0) return column;
+
+        // Fallback for tables where the middle header cell ("ФИО студента") was omitted, e.g. ["№", "Примечание"].
+        if (cells.Length == 2
+            && CellText(cells[0]).StartsWith("№", StringComparison.Ordinal)
+            && CellText(cells[1]).Contains("примечан", StringComparison.OrdinalIgnoreCase)
+            && rows.Skip(rowIndex + 1).Any(row => row.Elements<TableCell>().Count() >= 3))
+            return 1;
+
+        return -1;
     }
 
     private static string? ReadGroup(string text)
@@ -71,7 +108,7 @@ public static partial class RosterReader
             _ => ""
         }));
 
-    [GeneratedRegex(@"\bгрупп(?:а|ы|е|у|ой)?\s*[:№–—-]?\s*(?<name>\d{1,3}(?:\s*[-–]?\s*[А-ЯЁA-Z]{1,10})?(?:[-–]\d{1,3})?)\b",
+    [GeneratedRegex(@"\bгрупп(?:а|ы|е|у|ой)?\s*[:№–—-]?\s*(?<name>\d{1,3}(?:\s*[-–]?\s*[А-ЯЁA-Z]{1,10}(?:[-–][А-ЯЁA-Z]{1,5})?)?(?:[-–]\d{1,3})?)\b",
         RegexOptions.IgnoreCase)]
     private static partial Regex GroupHeading();
 

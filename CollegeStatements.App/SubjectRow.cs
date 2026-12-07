@@ -25,6 +25,9 @@ public sealed class SubjectRow : INotifyPropertyChanged
             case StatementKind.GradedCredit:
                 options.Add(new(StatementKind.GradedCredit, "Дифференцированный зачёт"));
                 break;
+            case StatementKind.ComplexGradedCredit:
+                options.Add(new(StatementKind.ComplexGradedCredit, "Комплексный дифзачёт"));
+                break;
             case StatementKind.CourseProject:
                 options.Add(new(StatementKind.CourseProject, "Курсовой проект"));
                 break;

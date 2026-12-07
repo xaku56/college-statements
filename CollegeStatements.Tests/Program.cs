@@ -23,8 +23,15 @@ var checks = new (string Name, Action Run)[]
         Is(first.Subjects.Single(s => s.Code == "ОД.01").Suggested == StatementKind.Exam, "Русский язык — экзамен в семестре 1.");
         Is(first.Subjects.Single(s => s.Code == "ОД.04").Suggested == StatementKind.CurrentControl, "Математика без формы контроля в семестре 1 получает ИТК.");
         Is(second.Subjects.Single(s => s.Code == "ОД.04").Suggested == StatementKind.Exam, "Математика — экзамен в семестре 2.");
-        var complexGraded = second.Subjects.Single(s => s.Code == "ОД.02");
-        Is(complexGraded.Suggested == StatementKind.None && !complexGraded.AllowsCurrentControl, "Комплексный дифзачёт не подменяется ИТК.");
+        var complexGraded = second.Subjects.Single(s => s.Code.Contains("ОД.02"));
+        Is(complexGraded.Suggested == StatementKind.ComplexGradedCredit && !complexGraded.AllowsCurrentControl
+            && complexGraded.ComponentNames is { Count: 2 }, "Комплексный дифзачёт объединяется в одну строку с двумя предметами.");
+        var complexPractice = PlanReader.Read(planFileName, 2, 2).Subjects.Single(s => s.Code.Contains("УП.02.01"));
+        Is(complexPractice.Suggested == StatementKind.ComplexGradedCredit
+            && complexPractice.ComponentNames is { Count: 2 }
+            && complexPractice.ComponentNames.Any(n => n.StartsWith("УП.02.01 "))
+            && complexPractice.ComponentNames.Any(n => n.StartsWith("ПП.02.01 ")),
+            "Для практик в комплексном дифзачёте сохраняются их коды.");
         var graded = second.Subjects.First(s => s.Assessment == "Дифзачёт");
         Is(graded.Suggested == StatementKind.GradedCredit && !graded.AllowsCurrentControl, "Обычный дифзачёт предлагается сам и не подменяется ИТК.");
         Is(first.Subjects.All(s => s.Code is not ("ОП" or "ОД")), "Итоговые строки не попадают в список предметов.");
@@ -86,6 +93,27 @@ var checks = new (string Name, Action Run)[]
                     RosterRow("", "Всего: 1"))));
         }
         Is(RosterReader.Read(path).Students.SequenceEqual([students.Students[0]]), "Строка с итогом отфильтрована.");
+    }),
+    ("Общий Word-файл импортирует несколько групп с названиями внутри таблиц", () =>
+    {
+        string path = Path.Combine(scratch, "multi-roster.docx");
+        using (var doc = WordprocessingDocument.Create(path, DocumentFormat.OpenXml.WordprocessingDocumentType.Document))
+        {
+            var part = doc.AddMainDocumentPart();
+            part.Document = new Document(new Body(
+                new Table(
+                    new TableRow(new TableCell(new Paragraph(new Run(new Text("Группа 11арх"))))),
+                    RosterRow("№п/п", "ФИО обучающегося", "Примечание"),
+                    RosterRow("1", students.Students[0], "")),
+                new Table(
+                    new TableRow(new TableCell(new Paragraph(new Run(new Text("Группа 42 АРХ-К (07.02.01)"))))),
+                    RosterRow("№", "Примечание"),
+                    RosterRow("1", students.Students[1], ""))));
+        }
+        var imported = RosterReader.ReadAll(path);
+        Is(imported.Count == 2, "Прочитаны обе группы.");
+        Is(imported[0].Name == "11АРХ" && imported[0].Students.SequenceEqual([students.Students[0]]), "Первая группа из объединённой шапки.");
+        Is(imported[1].Name == "42 АРХ-К" && imported[1].Students.SequenceEqual([students.Students[1]]), "Вторая группа с дефисом и без подписи ФИО.");
     }),
     ("Повторный импорт сохраняет существующую группу", () =>
     {
@@ -181,26 +209,32 @@ var checks = new (string Name, Action Run)[]
                 "Переименование и запись студентов откатились вместе.");
         }
     }),
-    ("Все пять бланков содержат таблицу нужного вида", () =>
+    ("Все шесть бланков и объединение в один DOCX валидны по OpenXML", () =>
     {
+        var complexSubject = new Subject("ОД.02, ПОО.01", "Литература, Родная литература",
+            "Комплексный диф. зачет", StatementKind.ComplexGradedCredit, false, ["Литература", "Родная литература"]);
         var allKinds = new[]
         {
             StatementKind.Exam, StatementKind.Credit, StatementKind.GradedCredit,
-            StatementKind.CourseProject, StatementKind.CurrentControl
+            StatementKind.ComplexGradedCredit, StatementKind.CourseProject, StatementKind.CurrentControl
         };
+        var combined = new List<Statement>();
         foreach (var kind in allKinds)
         {
+            var subj = kind == StatementKind.ComplexGradedCredit ? complexSubject : discipline;
+            var stmt = new Statement(students with { Students = students.Students.Reverse().ToArray() },
+                "09.02.11 Информационные системы", 3, 1, "2026/2027", subj, kind);
+            combined.Add(stmt);
             string path = Path.Combine(scratch, kind + ".docx");
             using (var output = File.Create(path))
-                StatementWriter.Write(output, new Statement(students with { Students = students.Students.Reverse().ToArray() },
-                    "09.02.11 Информационные системы",
-                    3, 1, "2026/2027", discipline, kind));
+                StatementWriter.Write(output, stmt);
             using var doc = WordprocessingDocument.Open(path, false);
             string? error = new OpenXmlValidator().Validate(doc).Select(e => e.Description).FirstOrDefault();
             Is(error is null, error ?? "");
             var body = doc.MainDocumentPart!.Document!.Body!;
             var rows = body.Elements<Table>().Single().Elements<TableRow>().ToArray();
             bool exam = kind == StatementKind.Exam;
+            bool complex = kind == StatementKind.ComplexGradedCredit;
             string expectedTitle = kind switch
             {
                 StatementKind.Exam => "ЭКЗАМЕНАЦИОННАЯ ВЕДОМОСТЬ",
@@ -217,11 +251,35 @@ var checks = new (string Name, Action Run)[]
                 Is(body.InnerText.Contains("Форма аттестации Дифференцированный зачет"), "Форма аттестации дифзачёта/курсового.");
                 Is(body.InnerText.Contains("/,"), "Два места под подпись преподавателя.");
             }
+            if (complex)
+            {
+                Is(body.InnerText.Contains("Форма аттестации Комплексный дифференцированный зачет"), "Форма аттестации комплексного дифзачёта.");
+                Is(body.InnerText.Contains("Итоговая оценка") && body.InnerText.Contains("Родная литература"), "Подколонки комплексного дифзачёта.");
+                Is(rows.Length == 4 && rows[2].Elements<TableCell>().Count() == 6, "Две строки шапки и 6 колонок данных для 2 предметов.");
+                Is(rows.Skip(2).Select(row => row.Elements<TableCell>().ElementAt(1).InnerText)
+                    .SequenceEqual(students.Students), "ФИО в комплексном бланке идут по алфавиту.");
+            }
+            else
+            {
+                Is(rows.Length == 3 && rows[0].Elements<TableCell>().Count() == (exam ? 5 : 4), "Колонки и число строк.");
+                Is(rows.Skip(1).Select(row => row.Elements<TableCell>().ElementAt(exam ? 2 : 1).InnerText)
+                    .SequenceEqual(students.Students), "ФИО в бланке идут по алфавиту независимо от исходного порядка.");
+                Is(rows[1].Elements<TableCell>().TakeLast(2).All(c => c.InnerText.Length == 0), "Отметки и подписи пустые.");
+            }
             Is(body.InnerText.Contains("Семестр 1") && body.InnerText.Contains("2026/2027"), "Семестр и учебный год.");
-            Is(rows.Length == 3 && rows[0].Elements<TableCell>().Count() == (exam ? 5 : 4), "Колонки и число строк.");
-            Is(rows.Skip(1).Select(row => row.Elements<TableCell>().ElementAt(exam ? 2 : 1).InnerText)
-                .SequenceEqual(students.Students), "ФИО в бланке идут по алфавиту независимо от исходного порядка.");
-            Is(rows[1].Elements<TableCell>().TakeLast(2).All(c => c.InnerText.Length == 0), "Отметки и подписи пустые.");
+        }
+
+        string combinedPath = Path.Combine(scratch, "Combined.docx");
+        using (var output = File.Create(combinedPath))
+            StatementWriter.WriteAll(output, combined);
+        using (var doc = WordprocessingDocument.Open(combinedPath, false))
+        {
+            string? error = new OpenXmlValidator().Validate(doc).Select(e => e.Description).FirstOrDefault();
+            Is(error is null, error ?? "");
+            var body = doc.MainDocumentPart!.Document!.Body!;
+            Is(body.Elements<Table>().Count() == combined.Count, "В едином DOCX присутствуют таблицы всех 6 ведомостей.");
+            Is(body.Descendants<Break>().Count(b => b.Type?.Value == BreakValues.Page) == combined.Count - 1,
+                "Между ведомостями стоят разрывы страниц.");
         }
     }),
 };

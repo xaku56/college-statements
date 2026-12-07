@@ -72,12 +72,24 @@
         </Style>
       </DataGrid.Resources>
       <DataGrid.Columns>
-        <DataGridTemplateColumn Header="Включить" Width="78">
+        <DataGridTemplateColumn Width="88">
+          <DataGridTemplateColumn.Header>
+            <CheckBox x:Name="SelectAllCheck" Content="Все" VerticalAlignment="Center" HorizontalAlignment="Center"
+                      ToolTip="Включить или отключить все предметы" IsEnabled="False" Click="OnSelectAllClick">
+              <CheckBox.LayoutTransform>
+                <ScaleTransform ScaleX="1.25" ScaleY="1.25"/>
+              </CheckBox.LayoutTransform>
+            </CheckBox>
+          </DataGridTemplateColumn.Header>
           <DataGridTemplateColumn.CellTemplate>
             <DataTemplate>
-              <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center"
+              <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center" Padding="4"
                         AutomationProperties.Name="{Binding Name}"
-                        IsEnabled="{Binding CanExport}" IsChecked="{Binding Selected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                        IsEnabled="{Binding CanExport}" IsChecked="{Binding Selected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}">
+                <CheckBox.LayoutTransform>
+                  <ScaleTransform ScaleX="1.35" ScaleY="1.35"/>
+                </CheckBox.LayoutTransform>
+              </CheckBox>
             </DataTemplate>
           </DataGridTemplateColumn.CellTemplate>
         </DataGridTemplateColumn>
@@ -111,10 +123,13 @@
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="*"/>
         <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="Auto"/>
       </Grid.ColumnDefinitions>
       <TextBlock x:Name="StatusText" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0"
                  Text="Загрузите учебный план Excel." AutomationProperties.LiveSetting="Polite"/>
-      <Button x:Name="ExportButton" Grid.Column="1" Content="Сформировать DOCX…" Padding="17,7"
+      <CheckBox x:Name="SingleFileCheck" Grid.Column="1" Content="В один файл DOCX" IsChecked="True"
+                VerticalAlignment="Center" Margin="0,0,14,0"/>
+      <Button x:Name="ExportButton" Grid.Column="2" Content="Сформировать DOCX…" Padding="17,7"
               Background="#D5E8FF" BorderBrush="#8CAFD6" FontWeight="SemiBold" IsEnabled="False" Click="OnExport"/>
     </Grid>
   </Grid>
