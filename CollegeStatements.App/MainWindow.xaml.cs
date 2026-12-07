@@ -90,7 +90,7 @@ public partial class MainWindow : Window
             SpecialtyText.Text = plan.Specialty;
             StatusText.Text = rows.Count == 0
                 ? "В выбранном семестре нет предметов."
-                : "Отметьте нужные предметы. Если ИТК назначен, его можно выбрать в колонке «Ведомость».";
+                : "Отметьте нужные предметы. При необходимости вид ведомости можно изменить в колонке «Ведомость».";
         }
         catch (Exception error)
         {
@@ -283,7 +283,15 @@ public partial class MainWindow : Window
             for (int i = 0; i < selected.Length; i++)
             {
                 var row = selected[i];
-                string type = row.Kind == StatementKind.Exam ? "Экзамен" : "ИТК";
+                string type = row.Kind switch
+                {
+                    StatementKind.Exam => "Экзамен",
+                    StatementKind.Credit => "Зачёт",
+                    StatementKind.GradedCredit => "Дифзачёт",
+                    StatementKind.CourseProject => "Курсовой проект",
+                    StatementKind.CurrentControl => "ИТК",
+                    _ => throw new InvalidOperationException("Не выбран вид ведомости.")
+                };
                 string file = $"{i + 1:00} {FileNamePart(row.Code, 20)} {FileNamePart(row.Name, 65)} — {type}.docx";
                 string path = Path.Combine(output, file);
                 string pending = path + ".tmp";

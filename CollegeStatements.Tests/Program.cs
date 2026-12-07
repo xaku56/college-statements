@@ -21,9 +21,12 @@ var checks = new (string Name, Action Run)[]
         var second = PlanReader.Read(planFileName, 1, 2);
         Is(first.Specialty.StartsWith("09.02.07 ", StringComparison.Ordinal), "У специальности есть код и название.");
         Is(first.Subjects.Single(s => s.Code == "ОД.01").Suggested == StatementKind.Exam, "Русский язык — экзамен в семестре 1.");
-        Is(first.Subjects.Single(s => s.Code == "ОД.04").Suggested == StatementKind.None, "Математика — экзамен в другом семестре.");
+        Is(first.Subjects.Single(s => s.Code == "ОД.04").Suggested == StatementKind.CurrentControl, "Математика без формы контроля в семестре 1 получает ИТК.");
         Is(second.Subjects.Single(s => s.Code == "ОД.04").Suggested == StatementKind.Exam, "Математика — экзамен в семестре 2.");
-        Is(!second.Subjects.Single(s => s.Code == "ОД.02").AllowsCurrentControl, "Дифзачёт не подменяется ИТК.");
+        var complexGraded = second.Subjects.Single(s => s.Code == "ОД.02");
+        Is(complexGraded.Suggested == StatementKind.None && !complexGraded.AllowsCurrentControl, "Комплексный дифзачёт не подменяется ИТК.");
+        var graded = second.Subjects.First(s => s.Assessment == "Дифзачёт");
+        Is(graded.Suggested == StatementKind.GradedCredit && !graded.AllowsCurrentControl, "Обычный дифзачёт предлагается сам и не подменяется ИТК.");
         Is(first.Subjects.All(s => s.Code is not ("ОП" or "ОД")), "Итоговые строки не попадают в список предметов.");
     }),
     ("Все пять учебных планов читаются по своим курсам", () =>
@@ -40,11 +43,14 @@ var checks = new (string Name, Action Run)[]
     {
         string file = Directory.GetFiles(inputs, "07.02.01*4 курс*.osf.xls").Single();
         var first = PlanReader.Read(file, 3, 1).Subjects.Single(s => s.Code == "МДК.01.03");
-        var second = PlanReader.Read(file, 3, 2).Subjects.Single(s => s.Code == "МДК.01.03");
-        Is(first.Assessment.Contains("Курсовая") && !first.AllowsCurrentControl, "Курсовой проект указан в семестре 5.");
-        Is(second.Assessment.Contains("Курсовая") && second.Suggested == StatementKind.Exam, "Курсовой проект и экзамен в семестре 6.");
+        var second = PlanReader.Read(file, 3, 2).Subjects.Where(s => s.Code == "МДК.01.03").ToArray();
+        Is(first.Assessment.Contains("Курсовая") && first.Suggested == StatementKind.CourseProject && !first.AllowsCurrentControl, "Курсовой проект указан в семестре 5.");
+        Is(second.Length == 2
+            && second.Any(s => s.Suggested == StatementKind.Exam)
+            && second.Any(s => s.Suggested == StatementKind.CourseProject && s.Assessment.Contains("Курсовая")),
+            "Экзамен и курсовой проект в семестре 6 идут отдельными строками.");
     }),
-    ("ИТК предлагается только при явном указании", () =>
+    ("Новые виды ведомостей, практики и ИТК по умолчанию для «Форма не указана»", () =>
     {
         string file = Path.Combine(scratch, "current-control.xlsx");
         WriteControlFixture(file);
@@ -52,11 +58,15 @@ var checks = new (string Name, Action Run)[]
         var explicitItk = first.Subjects.Single(s => s.Code == "МДК.01.01");
         var unspecified = first.Subjects.Single(s => s.Code == "МДК.01.02");
         var ambiguous = first.Subjects.Single(s => s.Code == "МДК.01.03");
+        var credit = first.Subjects.Single(s => s.Code == "СГ.04");
+        var practice = first.Subjects.Single(s => s.Code == "УП.01.01");
         Is(explicitItk.Suggested == StatementKind.CurrentControl && explicitItk.AllowsCurrentControl, "В плане указан ИТК.");
-        Is(unspecified.Suggested == StatementKind.None && unspecified.AllowsCurrentControl, "ИТК можно указать вручную.");
+        Is(unspecified.Suggested == StatementKind.CurrentControl && unspecified.AllowsCurrentControl, "Для «Форма не указана» по умолчанию ИТК.");
         Is(ambiguous.Suggested == StatementKind.None && ambiguous.AllowsCurrentControl, "Семестр ИТК не указан.");
+        Is(credit.Suggested == StatementKind.Credit && !credit.AllowsCurrentControl, "Обычный зачёт определяется по колонке «Зачеты».");
+        Is(practice.Suggested == StatementKind.GradedCredit && !practice.AllowsCurrentControl, "Учебная практика включается в список.");
         var second = PlanReader.Read(file, 1, 2).Subjects.Single(s => s.Code == "МДК.01.01");
-        Is(second.Suggested == StatementKind.None, "Отметка ИТК относится только к первому семестру.");
+        Is(second.Suggested == StatementKind.CurrentControl, "Во втором семестре без формы аттестации подставляется ИТК.");
     }),
     ("Word импортирует группу из шапки и 24 ФИО", () =>
     {
@@ -171,9 +181,14 @@ var checks = new (string Name, Action Run)[]
                 "Переименование и запись студентов откатились вместе.");
         }
     }),
-    ("Два бланка содержат таблицу нужного вида", () =>
+    ("Все пять бланков содержат таблицу нужного вида", () =>
     {
-        foreach (var kind in new[] { StatementKind.Exam, StatementKind.CurrentControl })
+        var allKinds = new[]
+        {
+            StatementKind.Exam, StatementKind.Credit, StatementKind.GradedCredit,
+            StatementKind.CourseProject, StatementKind.CurrentControl
+        };
+        foreach (var kind in allKinds)
         {
             string path = Path.Combine(scratch, kind + ".docx");
             using (var output = File.Create(path))
@@ -186,7 +201,22 @@ var checks = new (string Name, Action Run)[]
             var body = doc.MainDocumentPart!.Document!.Body!;
             var rows = body.Elements<Table>().Single().Elements<TableRow>().ToArray();
             bool exam = kind == StatementKind.Exam;
-            Is(body.InnerText.Contains(exam ? "ЭКЗАМЕНАЦИОННАЯ ВЕДОМОСТЬ" : "ИТОГ ТЕКУЩЕГО КОНТРОЛЯ"), "Заголовок формы.");
+            string expectedTitle = kind switch
+            {
+                StatementKind.Exam => "ЭКЗАМЕНАЦИОННАЯ ВЕДОМОСТЬ",
+                StatementKind.CurrentControl => "ИТОГ ТЕКУЩЕГО КОНТРОЛЯ",
+                _ => "ЗАЧЕТНАЯ ВЕДОМОСТЬ"
+            };
+            Is(body.InnerText.Contains(expectedTitle), "Заголовок формы.");
+            if (kind == StatementKind.CourseProject)
+                Is(body.InnerText.Contains("(Курсовой проект)"), "Подзаголовок курсового проекта.");
+            if (kind == StatementKind.Credit)
+                Is(body.InnerText.Contains("Форма аттестации Зачет"), "Форма аттестации обычного зачёта.");
+            if (kind is StatementKind.GradedCredit or StatementKind.CourseProject)
+            {
+                Is(body.InnerText.Contains("Форма аттестации Дифференцированный зачет"), "Форма аттестации дифзачёта/курсового.");
+                Is(body.InnerText.Contains("/,"), "Два места под подпись преподавателя.");
+            }
             Is(body.InnerText.Contains("Семестр 1") && body.InnerText.Contains("2026/2027"), "Семестр и учебный год.");
             Is(rows.Length == 3 && rows[0].Elements<TableCell>().Count() == (exam ? 5 : 4), "Колонки и число строк.");
             Is(rows.Skip(1).Select(row => row.Elements<TableCell>().ElementAt(exam ? 2 : 1).InnerText)
@@ -204,7 +234,11 @@ foreach (var check in checks)
 Console.WriteLine($"{checks.Length - failures}/{checks.Length} passed");
 if (args.Length > 1 && failures == 0)
 {
-    foreach (var type in new[] { StatementKind.Exam, StatementKind.CurrentControl })
+    foreach (var type in new[]
+    {
+        StatementKind.Exam, StatementKind.Credit, StatementKind.GradedCredit,
+        StatementKind.CourseProject, StatementKind.CurrentControl
+    })
     {
         using var sample = File.Create(Path.Combine(args[1], type + ".docx"));
         var group = new StudentGroup("31 ИС", Enumerable.Repeat("Александров Константин Александрович", 30).ToArray());
@@ -234,7 +268,9 @@ static void WriteControlFixture(string path)
             "Курсовые работы", "Контрольные работы", "Другие", "Семестр 1", "Семестр 2"],
         ["МДК.01.01", "Индивидуальный курс", "", "", "", "", "", "", "ИТК 1", "36", "54"],
         ["МДК.01.02", "Смежный курс", "", "", "", "", "", "", "", "36", "54"],
-        ["МДК.01.03", "Двухсеместровый курс", "", "", "", "", "", "", "ИТК", "36", "54"]
+        ["МДК.01.03", "Двухсеместровый курс", "", "", "", "", "", "", "ИТК", "36", "54"],
+        ["СГ.04", "Физическая культура", "", "1", "", "", "", "", "", "36", "36"],
+        ["УП.01.01", "Учебная практика", "", "", "1", "", "", "", "", "72", ""]
     ]);
 
     void AddSheet(string name, uint id, string[][] rows)

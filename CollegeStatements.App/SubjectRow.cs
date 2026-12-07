@@ -14,8 +14,21 @@ public sealed class SubjectRow : INotifyPropertyChanged
     {
         Subject = subject;
         var options = new List<StatementOption> { new(StatementKind.None, "—") };
-        if (subject.Suggested == StatementKind.Exam)
-            options.Add(new(StatementKind.Exam, "Экзаменационная"));
+        switch (subject.Suggested)
+        {
+            case StatementKind.Exam:
+                options.Add(new(StatementKind.Exam, "Экзаменационная"));
+                break;
+            case StatementKind.Credit:
+                options.Add(new(StatementKind.Credit, "Зачёт"));
+                break;
+            case StatementKind.GradedCredit:
+                options.Add(new(StatementKind.GradedCredit, "Дифференцированный зачёт"));
+                break;
+            case StatementKind.CourseProject:
+                options.Add(new(StatementKind.CourseProject, "Курсовой проект"));
+                break;
+        }
         if (subject.AllowsCurrentControl)
             options.Add(new(StatementKind.CurrentControl, "Итог текущего контроля"));
         Options = options;

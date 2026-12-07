@@ -1,6 +1,6 @@
 namespace CollegeStatements.Core;
 
-public enum StatementKind { None, Exam, CurrentControl }
+public enum StatementKind { None, Exam, Credit, GradedCredit, CourseProject, CurrentControl }
 
 public enum GroupSaveResult { Saved, NameInUse, Stale }
 

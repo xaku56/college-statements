@@ -8,8 +8,8 @@ public static class StatementWriter
 {
     public static void Write(Stream destination, Statement statement)
     {
-        if (statement.Kind is not (StatementKind.Exam or StatementKind.CurrentControl))
-            throw new ArgumentException("Выберите один из двух видов ведомости.", nameof(statement));
+        if (statement.Kind is StatementKind.None || !Enum.IsDefined(statement.Kind))
+            throw new ArgumentException("Выберите вид ведомости.", nameof(statement));
 
         using var document = WordprocessingDocument.Create(destination, WordprocessingDocumentType.Document);
         var part = document.AddMainDocumentPart();
@@ -17,21 +17,44 @@ public static class StatementWriter
         part.Document = new Document(body);
 
         bool exam = statement.Kind == StatementKind.Exam;
+        bool twoTeachers = statement.Kind is StatementKind.GradedCredit or StatementKind.CourseProject;
+        string title = statement.Kind switch
+        {
+            StatementKind.Exam => "ЭКЗАМЕНАЦИОННАЯ ВЕДОМОСТЬ",
+            StatementKind.CurrentControl => "ИТОГ ТЕКУЩЕГО КОНТРОЛЯ",
+            _ => "ЗАЧЕТНАЯ ВЕДОМОСТЬ"
+        };
+        string? assessmentForm = statement.Kind switch
+        {
+            StatementKind.Credit => "Зачет",
+            StatementKind.GradedCredit or StatementKind.CourseProject => "Дифференцированный зачет",
+            _ => null
+        };
+
         body.Append(
             Line(JustificationValues.Center, "0", "0", TextRun("МИНИСТЕРСТВО ОБРАЗОВАНИЯ САРАТОВСКОЙ ОБЛАСТИ", true)),
             Line(JustificationValues.Center, "0", "0", TextRun("ГОСУДАРСТВЕННОЕ АВТОНОМНОЕ ПРОФЕССИОНАЛЬНОЕ ОБРАЗОВАТЕЛЬНОЕ")),
             Line(JustificationValues.Center, "0", "0", TextRun("УЧРЕЖДЕНИЕ САРАТОВСКОЙ ОБЛАСТИ")),
             Line(JustificationValues.Center, "0", "245", TextRun("«САРАТОВСКИЙ АРХИТЕКТУРНО-СТРОИТЕЛЬНЫЙ КОЛЛЕДЖ»", true)),
-            Line(JustificationValues.Center, "0", "240", TextRun(exam
-                ? "ЭКЗАМЕНАЦИОННАЯ ВЕДОМОСТЬ" : "ИТОГ ТЕКУЩЕГО КОНТРОЛЯ", true, size: "28")),
+            Line(JustificationValues.Center, "0", statement.Kind == StatementKind.CourseProject ? "0" : "240",
+                TextRun(title, true, size: "28")));
+        if (statement.Kind == StatementKind.CourseProject)
+            body.Append(Line(JustificationValues.Center, "0", "200", TextRun("(Курсовой проект)")));
+        body.Append(
             Line(JustificationValues.Left, "0", "48", TextRun("Специальность "), TextRun(statement.Specialty, true, true)),
             Line(JustificationValues.Left, "0", "48", TextRun("Курс "), TextRun(statement.Course.ToString(), true, true),
                 TextRun("  Группа "), TextRun(statement.Group.Name, true, true)),
-            Line(JustificationValues.Left, "0", "48", TextRun("по "), TextRun($"{statement.Subject.Code} {statement.Subject.Name}", true, true)),
+            Line(JustificationValues.Left, "0", "48", TextRun("по "), TextRun($"{statement.Subject.Code} {statement.Subject.Name}", true, true)));
+        if (assessmentForm is not null)
+            body.Append(Line(JustificationValues.Left, "0", "48",
+                TextRun("Форма аттестации "), TextRun(assessmentForm, true, true)));
+        body.Append(
             Line(JustificationValues.Left, "0", "145", TextRun($"Семестр {statement.Semester}  {statement.AcademicYear} учебного года")),
             CreateTable(statement.Group, exam),
             Line(JustificationValues.Left, "125", "65", TextRun("Дата __________________________")),
-            Line(JustificationValues.Left, "0", "0", TextRun("Преподаватель ______________________ / __________________________ /")),
+            Line(JustificationValues.Left, "0", "0", TextRun(twoTeachers
+                ? "Преподаватель ____________ / ____________ /,   ____________ / ____________ /"
+                : "Преподаватель ______________________ / __________________________ /")),
             new SectionProperties(
                 new PageSize { Width = 11906U, Height = 16838U },
                 new PageMargin { Top = 1050, Bottom = 1000, Left = 1134U, Right = 1134U, Header = 420U, Footer = 420U, Gutter = 0U }));

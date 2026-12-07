@@ -107,20 +107,32 @@ public static partial class PlanReader
             if (hasExam && complexAssessment is null) assessments.Add("Экзамен");
             if (hasCredit && complexAssessment is null) assessments.Add("Зачёт");
             if (hasGradedCredit && complexAssessment is null) assessments.Add("Дифзачёт");
-            if (hasCoursework) assessments.Add("Курсовая работа / проект");
             if (hasCheck) assessments.Add("Контрольная работа");
             if (hasExplicitItk) assessments.Add("ИТК");
             else if (hasUnassignedItk) assessments.Add("ИТК без номера семестра");
             else if (hasOther) assessments.Add("Другая форма контроля");
 
-            bool ordinaryExam = hasExam && complexAssessment is null;
-            bool allowsItk = complexAssessment is null && !hasCredit && !hasGradedCredit
-                && (hasExplicitItk || (hasHours && !hasCoursework && !hasCheck));
-            StatementKind suggested = ordinaryExam ? StatementKind.Exam :
-                hasExplicitItk && allowsItk ? StatementKind.CurrentControl : StatementKind.None;
-            subjects.Add(new Subject(code, name,
-                assessments.Count == 0 ? "Форма не указана" : string.Join(", ", assessments),
-                suggested, allowsItk));
+            bool onlyCoursework = hasCoursework && assessments.Count == 0;
+            if (!onlyCoursework)
+            {
+                bool ordinaryExam = hasExam && complexAssessment is null;
+                bool ordinaryGradedCredit = hasGradedCredit && complexAssessment is null;
+                bool ordinaryCredit = hasCredit && complexAssessment is null;
+                bool allowsItk = complexAssessment is null && !hasCredit && !hasGradedCredit
+                    && (hasExplicitItk || (hasHours && !hasCheck));
+                StatementKind suggested =
+                    ordinaryExam ? StatementKind.Exam :
+                    ordinaryGradedCredit ? StatementKind.GradedCredit :
+                    ordinaryCredit ? StatementKind.Credit :
+                    (hasExplicitItk || assessments.Count == 0) && allowsItk ? StatementKind.CurrentControl :
+                    StatementKind.None;
+                subjects.Add(new Subject(code, name,
+                    assessments.Count == 0 ? "Форма не указана" : string.Join(", ", assessments),
+                    suggested, allowsItk));
+            }
+
+            if (hasCoursework)
+                subjects.Add(new Subject(code, name, "Курсовая работа / проект", StatementKind.CourseProject, false));
         }
         return subjects;
     }
@@ -196,7 +208,7 @@ public static partial class PlanReader
     [GeneratedRegex(@"^[А-ЯЁA-Z][А-ЯЁA-Z.]*\.\d{1,3}(?:\.\d{1,3})*(?=\s|$)", RegexOptions.IgnoreCase)]
     private static partial Regex EmbeddedSubjectCode();
 
-    [GeneratedRegex(@"^(?:ПМ|УП|ПП|ПДП|ГИА|ДЭ|ЭК)(?:\.|$)")]
+    [GeneratedRegex(@"^(?:ПМ|ГИА|ДЭ|ЭК)(?:\.|$)")]
     private static partial Regex SpecialRow();
 
     [GeneratedRegex(@"(?<![\d.])[1-8]+(?:\s*[-–—]\s*[1-8]+)?(?![\d.]|\s*%)")]
