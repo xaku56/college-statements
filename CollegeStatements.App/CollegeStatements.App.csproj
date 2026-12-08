@@ -5,8 +5,14 @@
     <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AssemblyName>CollegeStatements</AssemblyName>
+    <AssemblyName>Ведомости САСК</AssemblyName>
+    <Product>Ведомости САСК</Product>
+    <AssemblyTitle>Ведомости САСК</AssemblyTitle>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\app.ico" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../CollegeStatements.Core/CollegeStatements.Core.csproj" />
   </ItemGroup>
