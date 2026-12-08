@@ -32,6 +32,9 @@ var checks = new (string Name, Action Run)[]
             && complexPractice.ComponentNames.Any(n => n.StartsWith("УП.02.01 "))
             && complexPractice.ComponentNames.Any(n => n.StartsWith("ПП.02.01 ")),
             "Для практик в комплексном дифзачёте сохраняются их коды.");
+        var moduleExam = PlanReader.Read(planFileName, 3, 2).Subjects.Single(s => s.Code == "ПМ.07");
+        Is(moduleExam.Suggested == StatementKind.ModuleExam && moduleExam.Name.Contains("Соадминистрирование"),
+            "Экзамен по ПМ.07 распознаётся с полным названием модуля.");
         var graded = second.Subjects.First(s => s.Assessment == "Дифзачёт");
         Is(graded.Suggested == StatementKind.GradedCredit && !graded.AllowsCurrentControl, "Обычный дифзачёт предлагается сам и не подменяется ИТК.");
         Is(first.Subjects.All(s => s.Code is not ("ОП" or "ОД")), "Итоговые строки не попадают в список предметов.");
@@ -209,19 +212,26 @@ var checks = new (string Name, Action Run)[]
                 "Переименование и запись студентов откатились вместе.");
         }
     }),
-    ("Все шесть бланков и объединение в один DOCX валидны по OpenXML", () =>
+    ("Все семь бланков и объединение в один DOCX валидны по OpenXML", () =>
     {
         var complexSubject = new Subject("ОД.02, ПОО.01", "Литература, Родная литература",
             "Комплексный диф. зачет", StatementKind.ComplexGradedCredit, false, ["Литература", "Родная литература"]);
+        var moduleSubject = new Subject("ПМ.05", "Проектирование и разработка информационных систем",
+            "Экзамен по модулю", StatementKind.ModuleExam, false);
         var allKinds = new[]
         {
-            StatementKind.Exam, StatementKind.Credit, StatementKind.GradedCredit,
+            StatementKind.Exam, StatementKind.ModuleExam, StatementKind.Credit, StatementKind.GradedCredit,
             StatementKind.ComplexGradedCredit, StatementKind.CourseProject, StatementKind.CurrentControl
         };
         var combined = new List<Statement>();
         foreach (var kind in allKinds)
         {
-            var subj = kind == StatementKind.ComplexGradedCredit ? complexSubject : discipline;
+            var subj = kind switch
+            {
+                StatementKind.ComplexGradedCredit => complexSubject,
+                StatementKind.ModuleExam => moduleSubject,
+                _ => discipline
+            };
             var stmt = new Statement(students with { Students = students.Students.Reverse().ToArray() },
                 "09.02.11 Информационные системы", 3, 1, "2026/2027", subj, kind);
             combined.Add(stmt);
@@ -232,16 +242,23 @@ var checks = new (string Name, Action Run)[]
             string? error = new OpenXmlValidator().Validate(doc).Select(e => e.Description).FirstOrDefault();
             Is(error is null, error ?? "");
             var body = doc.MainDocumentPart!.Document!.Body!;
-            var rows = body.Elements<Table>().Single().Elements<TableRow>().ToArray();
-            bool exam = kind == StatementKind.Exam;
+            var table = body.Elements<Table>().Single();
+            var rows = table.Elements<TableRow>().ToArray();
+            bool exam = kind is StatementKind.Exam or StatementKind.ModuleExam;
             bool complex = kind == StatementKind.ComplexGradedCredit;
             string expectedTitle = kind switch
             {
-                StatementKind.Exam => "ЭКЗАМЕНАЦИОННАЯ ВЕДОМОСТЬ",
+                StatementKind.Exam or StatementKind.ModuleExam => "ЭКЗАМЕНАЦИОННАЯ ВЕДОМОСТЬ",
                 StatementKind.CurrentControl => "ИТОГ ТЕКУЩЕГО КОНТРОЛЯ",
                 _ => "ЗАЧЕТНАЯ ВЕДОМОСТЬ"
             };
             Is(body.InnerText.Contains(expectedTitle), "Заголовок формы.");
+            if (kind == StatementKind.ModuleExam)
+            {
+                Is(body.InnerText.Contains("по профессиональному модулю"), "Подзаголовок экзамена по ПМ.");
+                Is(body.InnerText.Contains("Председатель экзаменационной комиссии"), "Комиссия в подвале экзамена по ПМ.");
+                Is(body.InnerText.Contains("Решение об"), "Колонка решения об освоении.");
+            }
             if (kind == StatementKind.CourseProject)
                 Is(body.InnerText.Contains("(Курсовой проект)"), "Подзаголовок курсового проекта.");
             if (kind == StatementKind.Credit)
@@ -256,6 +273,9 @@ var checks = new (string Name, Action Run)[]
                 Is(body.InnerText.Contains("Форма аттестации Комплексный дифференцированный зачет"), "Форма аттестации комплексного дифзачёта.");
                 Is(body.InnerText.Contains("Итоговая оценка") && body.InnerText.Contains("Родная литература"), "Подколонки комплексного дифзачёта.");
                 Is(rows.Length == 4 && rows[2].Elements<TableCell>().Count() == 6, "Две строки шапки и 6 колонок данных для 2 предметов.");
+                var markWidths = table.Elements<TableGrid>().Single().Elements<GridColumn>().Skip(2).Take(3)
+                    .Select(c => c.Width?.Value).Distinct().ToArray();
+                Is(markWidths.Length == 1, "Все колонки оценок в комплексном дифзачёте одинаковой ширины.");
                 Is(rows.Skip(2).Select(row => row.Elements<TableCell>().ElementAt(1).InnerText)
                     .SequenceEqual(students.Students), "ФИО в комплексном бланке идут по алфавиту.");
             }

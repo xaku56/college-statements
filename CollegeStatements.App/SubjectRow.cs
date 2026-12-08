@@ -19,6 +19,9 @@ public sealed class SubjectRow : INotifyPropertyChanged
             case StatementKind.Exam:
                 options.Add(new(StatementKind.Exam, "Экзаменационная"));
                 break;
+            case StatementKind.ModuleExam:
+                options.Add(new(StatementKind.ModuleExam, "Экзамен по ПМ"));
+                break;
             case StatementKind.Credit:
                 options.Add(new(StatementKind.Credit, "Зачёт"));
                 break;

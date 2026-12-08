@@ -455,6 +455,7 @@ public partial class MainWindow : Window
                 string type = row.Kind switch
                 {
                     StatementKind.Exam => "Экзамен",
+                    StatementKind.ModuleExam => "Экзамен по ПМ",
                     StatementKind.Credit => "Зачёт",
                     StatementKind.GradedCredit => "Дифзачёт",
                     StatementKind.ComplexGradedCredit => "Комплексный дифзачёт",

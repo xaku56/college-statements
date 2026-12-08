@@ -88,11 +88,32 @@ public static partial class PlanReader
 
         var subjects = new List<Subject>();
         var emittedComplex = new HashSet<int>();
+        var moduleNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var row in plan.Skip(headerIndex + 1))
         {
             string code = NormalizeCode(Cell(row, 0));
             string name = Cell(row, 1);
-            if (!SubjectCode().IsMatch(code) || name.Length == 0 || SpecialRow().IsMatch(code))
+            if (name.Length == 0) continue;
+
+            var moduleHeader = ModuleHeaderCode().Match(code);
+            if (moduleHeader.Success)
+            {
+                moduleNames[$"ПМ.{moduleHeader.Groups[1].Value}"] = name;
+                continue;
+            }
+
+            var moduleExam = ModuleExamCode().Match(code);
+            if (moduleExam.Success)
+            {
+                if (!IncludesSemester(Cell(row, exam), semester)) continue;
+                string moduleCode = $"ПМ.{moduleExam.Groups[1].Value}";
+                string moduleName = moduleNames.TryGetValue(moduleCode, out string? found) ? found : name;
+                string assessment = name.Length > 0 ? name : "Экзамен по модулю";
+                subjects.Add(new Subject(moduleCode, moduleName, assessment, StatementKind.ModuleExam, false));
+                continue;
+            }
+
+            if (!SubjectCode().IsMatch(code) || SpecialRow().IsMatch(code))
                 continue;
 
             bool hasHours = HasHours(row, start);
@@ -253,6 +274,12 @@ public static partial class PlanReader
 
     [GeneratedRegex(@"^(?:ПМ|ГИА|ДЭ|ЭК)(?:\.|$)")]
     private static partial Regex SpecialRow();
+
+    [GeneratedRegex(@"^П[МM]\.(\d{1,3})$")]
+    private static partial Regex ModuleHeaderCode();
+
+    [GeneratedRegex(@"^П[МM]\.(\d{1,3})\.ЭК$")]
+    private static partial Regex ModuleExamCode();
 
     [GeneratedRegex(@"^(?:УП|ПП|ПДП)(?:\.|$)")]
     private static partial Regex PracticeCode();
